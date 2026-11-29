@@ -4,6 +4,7 @@ pragma solidity ^0.8.29;
 import {GuardCore} from "../src/GuardCore.sol";
 import {PositionGuard} from "../src/PositionGuard.sol";
 import {GuardExt} from "../src/GuardExt.sol";
+import {GuardCompound} from "../src/GuardCompound.sol";
 import {GuardMeter} from "../src/GuardMeter.sol";
 
 /// Everything the guard answers to at its one address: its own functions and GuardExt's (through fallback).
@@ -70,6 +71,9 @@ interface IGuard {
     function pricePool(uint256) external view returns (address);
     function moveVote(uint256) external view returns (address);
     function TWAP_WINDOW() external view returns (uint32);
+    function setCompound(uint256 tokenId, uint96 minAero) external;
+    function compoundOf(uint256 tokenId) external view returns (address owner, uint96 minAero, uint64 at);
+    function ext2() external view returns (address);
 }
 
 library GuardDeploy {
@@ -80,7 +84,9 @@ library GuardDeploy {
     {
         GuardMeter meter = new GuardMeter(npm, aero, sugar);
         GuardExt ext = new GuardExt(npm, aero, proxy, reactive, sugar, address(meter));
-        PositionGuard guard = new PositionGuard(npm, aero, proxy, reactive, sugar, address(meter), address(ext));
+        GuardCompound comp = new GuardCompound(npm, aero, proxy, reactive, sugar, address(meter));
+        PositionGuard guard =
+            new PositionGuard(npm, aero, proxy, reactive, sugar, address(meter), address(ext), address(comp));
         return IGuard(address(guard));
     }
 }

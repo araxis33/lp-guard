@@ -9,6 +9,12 @@ import {ICLPool, ICLGauge, IERC20, INonfungiblePositionManager} from "./interfac
 interface IExtSelf {
     function enterParked(uint256 id, address pool) external;
     function moveExec(uint256 tokenId, address target, int24 half) external;
+    function compoundStep(uint256 tokenId) external;
+}
+
+/// @dev GuardExt's entry for owners; with enterParked and moveExec, the only selectors routed to `ext`.
+interface IExt {
+    function open(GuardCore.OpenParams calldata p) external payable returns (uint256 tokenId);
 }
 
 /// @title PositionGuard
@@ -27,6 +33,8 @@ interface IExtSelf {
 contract PositionGuard is GuardCore {
     /// @notice The extension that runs the owner functions on this contract's storage.
     address public immutable ext;
+    /// @notice The compounding module (v1.3), run the same way as `ext`.
+    address public immutable ext2;
 
     constructor(
         address npm_,
@@ -35,14 +43,18 @@ contract PositionGuard is GuardCore {
         address reactive_,
         address sugar_,
         address meter_,
-        address ext_
+        address ext_,
+        address ext2_
     ) GuardCore(npm_, aero_, callbackProxy_, reactive_, sugar_, meter_) {
         ext = ext_;
+        ext2 = ext2_;
     }
 
     /// @notice Everything else (owner functions and views) runs in GuardExt on this contract's state.
     fallback() external payable {
-        address e = ext;
+        bytes4 sig = msg.sig;
+        address e = sig == IExt.open.selector || sig == IExtSelf.enterParked.selector
+            || sig == IExtSelf.moveExec.selector ? ext : ext2;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
             calldatacopy(ptr, 0, calldatasize())
@@ -128,6 +140,13 @@ contract PositionGuard is GuardCore {
         for (uint256 i = 0; i < alts.length; i++) {
             try meter.snap{gas: SNAP_GAS}(alts[i]) {} catch {}
         }
+        // last, with its own gas, so a compound that fails or runs dry leaves the check above intact
+        if (g.owner != address(0) && _compounding(tokenId, g.owner) && gasleft() > COMPOUND_GAS + 60_000) {
+            try IExtSelf(address(this)).compoundStep{gas: COMPOUND_GAS}(tokenId) {}
+            catch {
+                emit CompoundFailed(tokenId);
+            }
+        }
     }
 
     /// @dev Updates the out-of-range clock of a position and closes it when the grace period is over
@@ -168,7 +187,11 @@ contract PositionGuard is GuardCore {
             if (_parked[tokenId].owner != address(0)) _reviewPark(tokenId);
             return;
         }
-        if (g.gauge != address(0)) {
+        // with compounding on, AERO waits in the gauge for the hourly compound, unless none went through lately
+        if (
+            g.gauge != address(0)
+                && (!_compounding(tokenId, g.owner) || block.timestamp >= _compoundAt[tokenId] + PAYOUT_AFTER)
+        ) {
             uint256 before = aero.balanceOf(g.owner);
             uint256[] memory ids = new uint256[](1);
             ids[0] = tokenId;
@@ -248,6 +271,14 @@ contract PositionGuard is GuardCore {
     function deposit(uint256 tokenId, bool stake, uint32 graceSeconds) external payable lock {
         if (_parked[tokenId].owner != address(0)) revert IsParked();
         npm.transferFrom(msg.sender, address(this), tokenId);
+        // fees the NFT earned before go to the owner, not stuck here when the gauge collects them (Codex 28.11)
+        npm.collect(
+            INonfungiblePositionManager.CollectParams({
+                tokenId: tokenId, recipient: msg.sender, amount0Max: type(uint128).max, amount1Max: type(uint128).max
+            })
+        );
+        // a compounding setting left from an earlier stay of this NFT does not come back with it
+        delete _compound[tokenId];
         (uint160 sqrtP,,,,,) = ICLPool(_poolOf(tokenId)).slot0();
         (uint256 a0, uint256 a1) = sugar.principal(address(npm), tokenId, sqrtP);
         _record(tokenId, 0, a0, a1);
@@ -323,10 +354,14 @@ contract PositionGuard is GuardCore {
         if (g.owner != msg.sender) revert NotOwner();
         if (via != address(0)) {
             meter.aeroPrice(g.pool, via); // reverts unless it prices AERO for this pool
-        } else if (_reenterOn[tokenId]) {
-            // parked coins go back in on AERO pay: a pair without AERO must keep its price (Codex 26.11)
+        } else {
             (address t0, address t1) = _poolTokens(g.pool);
-            if (t0 != address(aero) && t1 != address(aero)) revert BadPricePool();
+            if (t0 != address(aero) && t1 != address(aero)) {
+                // parked coins go back in on AERO pay: a pair without AERO must keep its price (Codex 26.11)
+                if (_reenterOn[tokenId]) revert BadPricePool();
+                // without a price the AERO cannot be sold: compounding stops, the review pays out again (round 3)
+                delete _compound[tokenId];
+            }
         }
         _pricePool[tokenId] = via;
         emit PricePoolSet(tokenId, via);
@@ -382,49 +417,6 @@ contract PositionGuard is GuardCore {
         );
         // stopped at the price limit with part unsold: not an exit into the exit token (Codex 26.11)
         if (before - IERC20(tIn).balanceOf(address(this)) < amountIn) revert TooLittleReceived();
-    }
-
-    /// @notice AERO the position has earned in the gauge and not yet claimed.
-    function pendingAero(uint256 tokenId) external view returns (uint256) {
-        Guarded memory g = _guarded[tokenId];
-        if (g.gauge == address(0)) return 0;
-        uint256[] memory ids = new uint256[](1);
-        ids[0] = tokenId;
-        return ICLGauge(g.gauge).earned(address(this), ids);
-    }
-
-    /// @notice The review's numbers for a position right now, without acting on them.
-    ///         All in the pool's token1 at the 30-minute average price.
-    function standing(uint256 tokenId)
-        public
-        view
-        returns (uint256 holdValue, uint256 positionValue, uint256 aeroValue)
-    {
-        return _standing(tokenId);
-    }
-
-    /// @notice The other pools this position may be moved into.
-    function alternatesOf(uint256 tokenId) external view returns (address[] memory) {
-        return alternates[tokenId];
-    }
-
-    /// @notice `netRate` for this position's own pool and range, per day (1e18 = 100% of its value),
-    ///         and whether all of it was measured: a staked position, a full pay window, at least
-    ///         three price snapshots, and a price for AERO. A reading that is not measured is never
-    ///         acted on, so a pool is not left just because the guard has not watched it long enough.
-    ///         Like `payRate`, it describes a position that sits in range: one out of range earns no
-    ///         AERO whatever this says, and leaving it is the job of the out-of-range close (graceSeconds).
-    function netPerDay(uint256 tokenId) public view returns (int256 net, bool measured) {
-        Guarded storage g = _guarded[tokenId];
-        if (g.owner == address(0)) revert NotGuarded();
-        if (g.gauge == address(0)) return (0, false);
-        (,,,, int24 spacing, int24 lower, int24 upper,,,,,) = npm.positions(tokenId);
-        return meter.netPerDay(g.pool, (upper - lower) / 2, spacing, _pricePool[tokenId]);
-    }
-
-    /// @notice Positions the daily review goes through.
-    function reviewCount() external view returns (uint256) {
-        return _reviewList.length;
     }
 
     /// @dev The daily look at a parked plan: measure its pools, and go back in when the same pool has
@@ -501,47 +493,5 @@ contract PositionGuard is GuardCore {
         half = (upper - lower) / 2;
         address via = _pricePool[tokenId];
         target = meter.bestAlternate(alts, half, via, meter.netRate(pool, half, via) + int256(MOVE_MARGIN));
-    }
-
-    // ---- storage getters (here only, so GuardExt stays under the size limit) ----
-
-    function guarded(uint256 id) external view returns (Guarded memory) {
-        return _guarded[id];
-    }
-
-    function parked(uint256 id) external view returns (Park memory) {
-        return _parked[id];
-    }
-
-    function parkedTotal(address token) external view returns (uint256) {
-        return _parkedTotal[token];
-    }
-
-    function reviewList(uint256 i) external view returns (uint256) {
-        return _reviewList[i];
-    }
-
-    function pricePool(uint256 id) external view returns (address) {
-        return _pricePool[id];
-    }
-
-    function rangeWatch(uint256 id) external view returns (RangeWatch memory) {
-        return _rangeWatch[id];
-    }
-
-    function moveVote(uint256 id) external view returns (address) {
-        return _moveVote[id];
-    }
-
-    function netExitBps(uint256 id) external view returns (uint16) {
-        return _netExitBps[id];
-    }
-
-    function reenterOn(uint256 id) external view returns (bool) {
-        return _reenterOn[id];
-    }
-
-    function exitToken(uint256 id) external view returns (address) {
-        return _exitToken[id];
     }
 }

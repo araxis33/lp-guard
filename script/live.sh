@@ -75,12 +75,17 @@ deploy)
     EX=$(forge create src/GuardExt.sol:GuardExt --broadcast --rpc-url "$BASE_RPC"       --private-key "$LIVE_PRIVATE_KEY" --libraries "$LINK" --constructor-args $NPM $AERO $PROXY "$RX" $SUGAR "$MT" | awk '/Deployed to/{print $3}')
     [ -n "$EX" ] || { echo "GuardExt deploy failed"; exit 1; }
     save EX "$EX"; echo "GuardExt (Base): $EX"; }
+  [ -z "${CP:-}" ] && {
+    CP=$(forge create src/GuardCompound.sol:GuardCompound --broadcast --rpc-url "$BASE_RPC"       --private-key "$LIVE_PRIVATE_KEY" --libraries "$LINK" --constructor-args $NPM $AERO $PROXY "$RX" $SUGAR "$MT" | awk '/Deployed to/{print $3}')
+    [ -n "$CP" ] || { echo "GuardCompound deploy failed"; exit 1; }
+    save CP "$CP"; echo "GuardCompound (Base): $CP"; }
   [ -z "${PG:-}" ] && {
-    PG=$(forge create src/PositionGuard.sol:PositionGuard --broadcast --rpc-url "$BASE_RPC"       --private-key "$LIVE_PRIVATE_KEY" --libraries "$LINK" --constructor-args $NPM $AERO $PROXY "$RX" $SUGAR "$MT" "$EX" | awk '/Deployed to/{print $3}')
+    PG=$(forge create src/PositionGuard.sol:PositionGuard --broadcast --rpc-url "$BASE_RPC"       --private-key "$LIVE_PRIVATE_KEY" --libraries "$LINK" --constructor-args $NPM $AERO $PROXY "$RX" $SUGAR "$MT" "$EX" "$CP" | awk '/Deployed to/{print $3}')
     [ -n "$PG" ] || { echo "PositionGuard deploy failed"; exit 1; }
     save PG "$PG"; echo "PositionGuard (Base): $PG"; }
   # the guard must run the extension and meter deployed above, nothing else
   [ "$(read_ call "$PG" 'ext()(address)' --rpc-url "$BASE_RPC" | tr 'A-F' 'a-f')" = "$(echo "$EX" | tr 'A-F' 'a-f')" ] || { echo "guard.ext mismatch"; exit 1; }
+  [ "$(read_ call "$PG" 'ext2()(address)' --rpc-url "$BASE_RPC" | tr 'A-F' 'a-f')" = "$(echo "$CP" | tr 'A-F' 'a-f')" ] || { echo "guard.ext2 mismatch"; exit 1; }
   [ "$(read_ call "$PG" 'meter()(address)' --rpc-url "$BASE_RPC" | tr 'A-F' 'a-f')" = "$(echo "$MT" | tr 'A-F' 'a-f')" ] || { echo "guard.meter mismatch"; exit 1; }
   [ "$(read_ call "$RX" 'guard()(address)' --rpc-url "$REACT_RPC" | tr 'A-F' 'a-f')" = "$(echo "$PG" | tr 'A-F' 'a-f')" ] && WIRED=1
   [ -z "${WIRED:-}" ] && {

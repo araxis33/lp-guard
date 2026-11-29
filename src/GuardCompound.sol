@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.29;
+
+import {GuardCore} from "./GuardCore.sol";
+import {MulDiv} from "./lib/MulDiv.sol";
+import {ICLPool, ICLGauge, ICLGaugeFactory, IERC20, INonfungiblePositionManager} from "./interfaces/IAero.sol";
+
+/// @title GuardCompound
+/// @notice v1.3: puts a staked position's AERO back into the same position (same NFT, same range) instead
+///         of paying it out. Runs only through PositionGuard's `fallback` (delegatecall), on the guard's
+///         storage and balances, like GuardExt.
+///
+///         One compound, inside the hourly check: unstake (the gauge pays the AERO to the guard), swap the
+///         AERO into the position's two tokens in the shares its range holds them now, add them to the
+///         position's liquidity, stake it again. What the range does not take goes to the owner. It all
+///         runs in one call that the check wraps in `try`: if any step fails, nothing happened.
+///
+///         Accounting: the hold baseline (entry0/entry1) stays the one the position started with, and the
+///         compounded AERO shows up as position value; `aeroPaid` only counts AERO actually sent out. So
+///         "position + AERO paid against simply holding" stays honest.
+contract GuardCompound is GuardCore {
+    using MulDiv for uint256;
+
+    /// @notice Least value of the AERO that must come out of the swaps, in the pool's token1 at the
+    ///         30-minute average (each swap alone is held to 98%; this caps a two-swap route too).
+    uint256 public constant MIN_OUT_PCT = 97;
+
+    /// @dev This contract's own address: a call straight to it (not through the guard) is refused.
+    address private immutable self;
+
+    constructor(address npm_, address aero_, address callbackProxy_, address reactive_, address sugar_, address meter_)
+        GuardCore(npm_, aero_, callbackProxy_, reactive_, sugar_, meter_)
+    {
+        self = address(this);
+    }
+
+    /// @notice Turn compounding on (`minAero` = least AERO worth one compound) or off (0). Owner only, staked
+    ///         positions only; a pair without AERO needs its price pool set first (the AERO is sold there).
+    ///         Off again, the daily review pays AERO out as before. Moving the position or going back in
+    ///         makes a new NFT: compounding starts off there and must be turned on again.
+    function setCompound(uint256 tokenId, uint96 minAero) external {
+        if (address(this) == self) revert NotGuarded();
+        Guarded storage g = _guarded[tokenId];
+        if (g.owner != msg.sender) revert NotOwner();
+        if (minAero > 0) {
+            if (g.gauge == address(0)) revert BadLimit();
+            (address t0, address t1) = _poolTokens(g.pool);
+            if (t0 != address(aero) && t1 != address(aero) && _pricePool[tokenId] == address(0)) revert BadPricePool();
+        }
+        _compound[tokenId] = Compound({owner: msg.sender, min: minAero});
+        _compoundAt[tokenId] = uint64(block.timestamp);
+        emit CompoundSet(tokenId, minAero);
+    }
+
+    /// @notice The compounding setting of a position and when it last compounded (or was turned on).
+    function compoundOf(uint256 tokenId) external view returns (address owner, uint96 minAero, uint64 at) {
+        Compound memory c = _compound[tokenId];
+        return (c.owner, c.min, _compoundAt[tokenId]);
+    }
+
+    /// @dev Called by the guard on itself from the hourly check, under its lock. Returns without doing
+    ///      anything when a compound is not due or not safe right now; reverts (and so undoes everything)
+    ///      when one that started cannot finish within its limits.
+    function compoundStep(uint256 tokenId) external {
+        if (msg.sender != address(this)) revert NotOwner();
+        Guarded memory g = _guarded[tokenId];
+        Compound memory c = _compound[tokenId];
+        if (g.gauge == address(0) || c.min == 0 || c.owner != g.owner) return;
+        if (block.timestamp < _compoundAt[tokenId] + COMPOUND_GAP) return;
+        address via = _pricePool[tokenId];
+        (,, address t0, address t1,, int24 lower, int24 upper,,,,,) = npm.positions(tokenId);
+        // a pair without AERO whose price pool was cleared cannot sell the AERO: not a failure to retry hourly
+        if (t0 != address(aero) && t1 != address(aero) && via == address(0)) return;
+        ICLGauge gauge = ICLGauge(g.gauge);
+        // deferred AERO belongs to the guard's account, not to a position: leave it alone (Codex 28.11)
+        if (gauge.deferredEmissions(address(this)) != 0) return;
+        // rewards claimed within minStakeBlocks of the last deposit are forfeited (100% on Base, 28.11)
+        (uint256 minBlocks,) = ICLGaugeFactory(gauge.gaugeFactory()).effectivePenaltyConfig(address(gauge));
+        if (block.number < gauge.depositBlock(tokenId) + minBlocks) return;
+        {
+            uint256[] memory ids = new uint256[](1);
+            ids[0] = tokenId;
+            if (gauge.earned(address(this), ids) < c.min) return;
+        }
+        // only in range: out of range the position takes one token and earns nothing anyway
+        if (!_inRange(g.pool, lower, upper)) return;
+
+        // everything below is measured against these, so coins parked for others are never touched
+        uint256 b0 = IERC20(t0).balanceOf(address(this));
+        uint256 b1 = IERC20(t1).balanceOf(address(this));
+        uint256 bA = aero.balanceOf(address(this));
+
+        // unstake: the gauge claims this position's AERO (and any fees of the NFT) to the guard
+        nftExpected = 1;
+        gauge.withdraw(tokenId);
+        nftExpected = 0;
+        if (gauge.deferredEmissions(address(this)) != 0) revert TransferFailed(); // AERO not paid: undo
+        uint256 got = aero.balanceOf(address(this)) - bA;
+        if (got < c.min) revert TooLittleReceived();
+
+        uint256 px = meter.aeroPrice(g.pool, via); // 1e18 AERO in token1, 30-minute averages
+        uint256 aeroValue = got.mulDiv(px, 1e18);
+        _toPair(g.pool, via, t0, t1, got, lower, upper);
+        // the swaps may have pushed the price across an edge: adding then would restake out of range (Codex 28.11)
+        if (!_inRange(g.pool, lower, upper)) revert TooLittleReceived();
+
+        uint160 sp = sugar.getSqrtRatioAtTick(_twapTick(g.pool));
+        uint256 a0 = IERC20(t0).balanceOf(address(this)) - b0;
+        uint256 a1 = IERC20(t1).balanceOf(address(this)) - b1;
+        uint256 have = _in1(a0, sp) + a1;
+        if (have * 100 < aeroValue * MIN_OUT_PCT) revert TooLittleReceived();
+
+        IERC20(t0).approve(address(npm), a0);
+        IERC20(t1).approve(address(npm), a1);
+        (, uint256 used0, uint256 used1) = npm.increaseLiquidity(
+            INonfungiblePositionManager.IncreaseLiquidityParams({
+                tokenId: tokenId,
+                amount0Desired: a0,
+                amount1Desired: a1,
+                amount0Min: 0,
+                amount1Min: 0,
+                deadline: block.timestamp
+            })
+        );
+        // most of it must go in; a range that took little waits for a better hour (Codex 28.11)
+        if ((_in1(used0, sp) + used1) * 10 < have * 9) revert TooLittleReceived();
+
+        npm.approve(address(gauge), tokenId);
+        gauge.deposit(tokenId);
+
+        // never below where this started: coins parked for others stay whole (Codex 28.11)
+        if (IERC20(t0).balanceOf(address(this)) < b0 || IERC20(t1).balanceOf(address(this)) < b1) {
+            revert TransferFailed();
+        }
+        // what the range did not take, and anything the gauge sent along, goes to the owner; leftover AERO
+        // (as a pair token or not) is AERO paid out, so the standing keeps counting it (Codex 28.11)
+        uint256 leftA = aero.balanceOf(address(this)) - bA;
+        // the other leftovers came from AERO too: counted back in AERO at the same price (Codex 28.11, round 3)
+        uint256 l0 = t0 == address(aero) ? 0 : IERC20(t0).balanceOf(address(this)) - b0;
+        uint256 l1 = t1 == address(aero) ? 0 : IERC20(t1).balanceOf(address(this)) - b1;
+        _guarded[tokenId].aeroPaid += leftA + (_in1(l0, sp) + l1).mulDiv(1e18, px);
+        _sendNew(t0, g.owner, b0);
+        _sendNew(t1, g.owner, b1);
+        if (address(aero) != t0 && address(aero) != t1 && leftA > 0 && !aero.transfer(g.owner, leftA)) {
+            revert TransferFailed();
+        }
+        _compoundAt[tokenId] = uint64(block.timestamp);
+        emit Compounded(tokenId, got, used0, used1);
+    }
+
+    /// @dev Both the 30-minute average and the current price inside [lower, upper), and the pool not pushed.
+    function _inRange(address pool, int24 lower, int24 upper) internal view returns (bool) {
+        int24 avg = _twapTick(pool);
+        (, int24 spot,,,,) = ICLPool(pool).slot0();
+        int24 gap = spot > avg ? spot - avg : avg - spot;
+        return avg >= lower && avg < upper && spot >= lower && spot < upper && gap <= MAX_SPOT_DEVIATION;
+    }
+
+    /// @dev Turns `amount` AERO into the two tokens of `pool` in the value shares its range [lower, upper)
+    ///      holds them at the 30-minute average. AERO in the pair: one swap in the pool itself. Otherwise:
+    ///      all AERO into the price pool's other token (one of the pair), then that token's share across.
+    function _toPair(address pool, address via, address t0, address t1, uint256 amount, int24 lower, int24 upper)
+        internal
+    {
+        address coin = address(aero); // the token we hold now
+        if (t0 != coin && t1 != coin) {
+            address x = ICLPool(via).token0() == coin ? ICLPool(via).token1() : ICLPool(via).token0();
+            uint256 bx = IERC20(x).balanceOf(address(this));
+            _leg(via, coin, amount);
+            amount = IERC20(x).balanceOf(address(this)) - bx;
+            coin = x;
+        }
+        // value share of token0 in the range at the average price, 1e18 = all
+        uint256 share0 = _share0(pool, lower, upper);
+        uint256 across = coin == t0 ? amount.mulDiv(1e18 - share0, 1e18) : amount.mulDiv(share0, 1e18);
+        if (across > 0) _leg(pool, coin, across);
+    }
+
+    /// @dev Value share of token0 (1e18 = all) of liquidity in [lower, upper) at the pool's 30-minute average.
+    function _share0(address pool, int24 lower, int24 upper) internal view returns (uint256) {
+        uint160 sp = sugar.getSqrtRatioAtTick(_twapTick(pool));
+        uint160 sl = sugar.getSqrtRatioAtTick(lower);
+        uint160 su = sugar.getSqrtRatioAtTick(upper);
+        // per unit of liquidity: amount0 = (su - sp) / (sp * su) * Q96, amount1 = (sp - sl) / Q96
+        uint256 amt0 = uint256(su - sp).mulDiv(Q96, sp).mulDiv(Q96, su);
+        uint256 amt1 = uint256(sp - sl);
+        uint256 v0 = _in1(amt0, sp);
+        return v0.mulDiv(1e18, v0 + amt1);
+    }
+
+    /// @dev Swaps all `amountIn` of `tokenIn` in `pool` (a pool of the factory) for its other token, valued at
+    ///      the 30-minute average: at least 98% of that value, never past MAX_SPOT_DEVIATION from it, and the
+    ///      whole input must be sold (a price limit could otherwise stop it half way).
+    function _leg(address pool, address tokenIn, uint256 amountIn) internal {
+        (address p0, address p1) = _poolTokens(pool);
+        bool zeroForOne = tokenIn == p0;
+        if (!zeroForOne && tokenIn != p1) revert BadSwapPool();
+        int24 avg = _twapTick(pool);
+        uint160 sp = sugar.getSqrtRatioAtTick(avg);
+        uint256 fair = zeroForOne ? _in1(amountIn, sp) : amountIn.mulDiv(Q96, sp).mulDiv(Q96, sp);
+        uint256 before = IERC20(tokenIn).balanceOf(address(this));
+        _swap(
+            pool,
+            zeroForOne,
+            tokenIn,
+            zeroForOne ? p1 : p0,
+            amountIn,
+            fair * 98 / 100,
+            sugar.getSqrtRatioAtTick(zeroForOne ? avg - MAX_SPOT_DEVIATION : avg + MAX_SPOT_DEVIATION)
+        );
+        if (before - IERC20(tokenIn).balanceOf(address(this)) < amountIn) revert TooLittleReceived();
+    }
+
+    // ---- views moved here from PositionGuard in v1.3 (it no longer fits 24 KB with compounding) ----
+
+    /// @notice AERO the position has earned in the gauge and not yet claimed.
+    function pendingAero(uint256 tokenId) external view returns (uint256) {
+        Guarded memory g = _guarded[tokenId];
+        if (g.gauge == address(0)) return 0;
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = tokenId;
+        return ICLGauge(g.gauge).earned(address(this), ids);
+    }
+
+    /// @notice The review's numbers for a position right now, without acting on them. All in the pool's
+    ///         token1 at the 30-minute average price. With compounding on, `aeroValue` includes the AERO
+    ///         held back in the gauge for the next compound.
+    function standing(uint256 tokenId)
+        external
+        view
+        returns (uint256 holdValue, uint256 positionValue, uint256 aeroValue)
+    {
+        return _standing(tokenId);
+    }
+
+    /// @notice The other pools this position may be moved into.
+    function alternatesOf(uint256 tokenId) external view returns (address[] memory) {
+        return alternates[tokenId];
+    }
+
+    /// @notice `netRate` for this position's own pool and range, per day (1e18 = 100% of its value),
+    ///         and whether all of it was measured (see PositionGuard's review).
+    function netPerDay(uint256 tokenId) external view returns (int256 net, bool measured) {
+        return _netPerDay(tokenId);
+    }
+
+    /// @notice Positions the daily review goes through.
+    function reviewCount() external view returns (uint256) {
+        return _reviewList.length;
+    }
+
+    function guarded(uint256 id) external view returns (Guarded memory) {
+        return _guarded[id];
+    }
+
+    function parked(uint256 id) external view returns (Park memory) {
+        return _parked[id];
+    }
+
+    function parkedTotal(address token) external view returns (uint256) {
+        return _parkedTotal[token];
+    }
+
+    function reviewList(uint256 i) external view returns (uint256) {
+        return _reviewList[i];
+    }
+
+    function pricePool(uint256 id) external view returns (address) {
+        return _pricePool[id];
+    }
+
+    function rangeWatch(uint256 id) external view returns (RangeWatch memory) {
+        return _rangeWatch[id];
+    }
+
+    function moveVote(uint256 id) external view returns (address) {
+        return _moveVote[id];
+    }
+
+    function netExitBps(uint256 id) external view returns (uint16) {
+        return _netExitBps[id];
+    }
+
+    function reenterOn(uint256 id) external view returns (bool) {
+        return _reenterOn[id];
+    }
+
+    function exitToken(uint256 id) external view returns (address) {
+        return _exitToken[id];
+    }
+}

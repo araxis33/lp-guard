@@ -36,6 +36,15 @@ interface INonfungiblePositionManager {
         uint256 deadline;
     }
 
+    struct IncreaseLiquidityParams {
+        uint256 tokenId;
+        uint256 amount0Desired;
+        uint256 amount1Desired;
+        uint256 amount0Min;
+        uint256 amount1Min;
+        uint256 deadline;
+    }
+
     struct CollectParams {
         uint256 tokenId;
         address recipient;
@@ -78,6 +87,11 @@ interface INonfungiblePositionManager {
         returns (uint256 amount0, uint256 amount1);
 
     function collect(CollectParams calldata params) external payable returns (uint256 amount0, uint256 amount1);
+
+    function increaseLiquidity(IncreaseLiquidityParams calldata params)
+        external
+        payable
+        returns (uint128 liquidity, uint256 amount0, uint256 amount1);
 }
 
 interface ICLFactory {
@@ -142,6 +156,17 @@ interface ICLGauge {
     function voter() external view returns (address);
     /// Cumulative reward share the gauge has settled into its pool so far (AERO, 1e18).
     function lastCumulativeRewardShare() external view returns (uint256);
+    /// Block of the position's latest deposit: rewards claimed before depositBlock + minStakeBlocks are forfeited.
+    function depositBlock(uint256 tokenId) external view returns (uint256);
+    /// AERO the gauge owes an account (not a position) after a mint that failed on withdraw.
+    function deferredEmissions(address account) external view returns (uint256);
+    function gaugeFactory() external view returns (address);
+}
+
+/// Aero's CL gauge factory: the early-unstake penalty of each gauge.
+interface ICLGaugeFactory {
+    /// minStakeBlocks: blocks after a deposit during which claimed rewards lose penaltyRate / 1e6.
+    function effectivePenaltyConfig(address gauge) external view returns (uint256 minStakeBlocks, uint256 penaltyRate);
 }
 
 /// Aero's LeafVoter (CLGauge.voter()): what each gauge has accrued, settled or not.

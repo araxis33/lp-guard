@@ -238,6 +238,30 @@ abstract contract GuardCore is AbstractCallback {
     /// @dev The pool the guard is swapping in right now; only it may ask to be paid.
     address internal swapPool;
 
+    /// @dev Per position (v1.3): put its AERO back into the same position instead of paying it out.
+    ///      `owner` is who turned it on: a setting left behind on an NFT id that later comes back under
+    ///      another owner does nothing. `min` = least AERO worth one compound; 0 = off.
+    struct Compound {
+        address owner;
+        uint96 min;
+    }
+
+    mapping(uint256 tokenId => Compound) internal _compound;
+    /// @dev When the position was last compounded (or compounding was turned on).
+    mapping(uint256 tokenId => uint64) internal _compoundAt;
+    /// @notice Least time between two compounds of a position.
+    uint64 public constant COMPOUND_GAP = 20 hours;
+    /// @notice With compounding on, the daily review leaves AERO in the gauge; if no compound went
+    ///         through for this long (no price history, refused swaps, dust), it pays AERO out again.
+    uint64 public constant PAYOUT_AFTER = 3 days;
+    /// @notice Gas the hourly check gives one compound (claim, unstake, up to two swaps, add, restake).
+    uint256 public constant COMPOUND_GAS = 2_200_000;
+    /// @notice AERO went back into the position: `aeroIn` claimed, `used0`/`used1` added to its liquidity.
+    event Compounded(uint256 indexed tokenId, uint256 aeroIn, uint256 used0, uint256 used1);
+    event CompoundSet(uint256 indexed tokenId, uint96 minAero);
+    /// @notice A compound reverted (price pushed, swap refused, gas); the position stayed staked as it was.
+    event CompoundFailed(uint256 indexed tokenId);
+
     // TransferFailed() comes from AbstractPayer (via AbstractCallback).
 
     /// @notice What `open` needs. The range is placed around the chosen pool's current price.
@@ -658,7 +682,25 @@ abstract contract GuardCore is AbstractCallback {
     {
         Guarded storage g = _guarded[tokenId];
         if (g.owner == address(0)) revert NotGuarded();
-        return meter.standing(tokenId, g.pool, g.entry0, g.entry1, g.aeroPaid, _pricePool[tokenId]);
+        return meter.standing(tokenId, g.pool, g.entry0, g.entry1, g.aeroPaid + _held(tokenId, g), _pricePool[tokenId]);
+    }
+
+    /// @dev True when the position's current owner has compounding on.
+    function _compounding(uint256 tokenId, address owner) internal view returns (bool) {
+        Compound memory c = _compound[tokenId];
+        return c.min > 0 && c.owner == owner;
+    }
+
+    /// @dev AERO the position has earned and the guard holds back for compounding (0 when compounding
+    ///      is off: the review pays it out). The gauge adds the guard's deferred AERO, which belongs to no
+    ///      one position, to `earned`: it is taken out.
+    function _held(uint256 tokenId, Guarded storage g) internal view returns (uint256) {
+        if (g.gauge == address(0) || !_compounding(tokenId, g.owner)) return 0;
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = tokenId;
+        uint256 e = ICLGauge(g.gauge).earned(address(this), ids);
+        uint256 d = ICLGauge(g.gauge).deferredEmissions(address(this));
+        return e > d ? e - d : 0;
     }
 
     /// @dev See `netPerDay` (GuardExt).
