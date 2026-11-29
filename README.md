@@ -1,131 +1,165 @@
 # LP Guard
 
-A guard for concentrated liquidity positions on Aero (Slipstream) on Base.
+A guard for concentrated liquidity positions on Aero (Slipstream) on Base, run by a clock on
+[Reactive Network](https://reactive.network). No bot, no server, no keys.
 
-You hand your position to the guard. It keeps the position staked, so it keeps earning AERO.
-If the pool's price leaves your range and stays out for longer than the grace period you chose,
-the position is closed automatically and everything goes back to your wallet: both tokens,
-the fees and the AERO. No bot, no server, no keys: the watching is done by a contract on
-[Reactive Network](https://reactive.network).
+You put USDC (or WETH) in. The guard opens a position in the pool of the pair that has been
+paying the most, stakes it so it earns AERO, and from then on Reactive wakes it up on its own:
+
+- **every hour** it checks the price. If the price leaves your range and stays out for longer
+  than your grace period (3 h by default), the guard closes the position;
+- **once a day** it reviews the position against simply holding the two coins. If the position is
+  behind holding by more than your limit (3% by default), or the pool pays less a day than its
+  price swings cost, the guard closes it;
+- after a close, with re-entry on (an option at entry), the coins are swapped into USDC and
+  **parked inside the guard** until a pool of the same pair pays again, then the guard opens a new
+  position by itself. With re-entry off, everything goes straight to the owner's wallet;
+- **the owner can take everything back at any time**: the position, or the parked USDC.
 
 Built for the Reactive Omni Buildathon, track "Set It and Forget It".
 
-**Status: live on Base and Reactive mainnet since 18 Nov 2026. Not audited. Use only small amounts.**
+**Why I built it.** I hold AERO and I provided liquidity on Aero by hand. A position that drifts
+out of range stops earning and quietly loses against just holding the coins, and I only noticed
+when I happened to look. I wanted something I would keep switched on myself: it watches every
+hour, decides every day, and only ever pays me.
 
-Page: https://araxis33.github.io/lp-guard/
+**Status: v1.2 live on Base and Reactive mainnet since 26 Nov 2026. Not audited. Use small amounts.**
 
-## Mainnet deployment (v1.1, 19 Nov 2026)
+Page: https://araxis33.github.io/lp-guard/ · What is on chain and what is not: [STATUS.md](STATUS.md)
 
-- `PositionGuard` (Base 8453): `0x426B54428325Cc674a7f97D435CB0Dff160C01Dd`
-- `GuardMeter` (Base 8453, created by the guard): `0xB6eF3b5Fd211aE0e8237E4C5F55d3Ab113EaD297`
-- `PoolMath` library (Base 8453): `0xE4Dab7bE03f21f576B78a1E84c4c268cC8D3dF04`
-- `GuardReactive` (Reactive 1597): `0xAC3987961BD8e05b707D984023014Af6F4260bac`
+## Mainnet contracts (v1.2)
 
-Deployed with `script/live.sh deploy`. `GuardReactive` is the guard's clock: on Reactive's Cron1000
-event (about every 17 minutes) it asks the guard on Base for the hourly check (price snapshots, the
-out-of-range close) or, once a day, the review (against holding, the net rule, a move into a pool of
-the same pair that pays more). It does not react to swaps, so a busy pool does not burn REACT.
-Its deployer can stop the clock, point it at a new guard and take back the REACT it holds.
-What is on chain and what is not is tracked in [STATUS.md](STATUS.md).
+| Contract | Chain | Address |
+|---|---|---|
+| `PositionGuard` | Base 8453 | `0x6D8515f34F020b5D274B5B08b2322Ae41E0b5E85` |
+| `GuardExt` (owner functions, reached through the guard's fallback) | Base 8453 | `0xc3947bD337ba350fB6393b83BA8dF3d3fC57ef39` |
+| `GuardMeter` (pool pay and price snapshots) | Base 8453 | `0xDe2F195DfBe40b903a72a6e791515079b27d93ea` |
+| `PoolMath` (library) | Base 8453 | `0x692e061A6Cc574cEf3b64bAed4F0f4F1D335d03b` |
+| `GuardReactive` (the clock) | Reactive 1597 | `0xAC3987961BD8e05b707D984023014Af6F4260bac` |
 
-Known limit: an NFT sent to the guard with a plain `transferFrom` (not through `deposit`) cannot be
-noticed by the guard and has no owner on record. Always use the page or `deposit`.
+`GuardReactive` subscribes to Reactive's `Cron1000` event (about every 17 minutes). When an hour has
+passed it emits `CheckRequested` and asks the guard on Base for the hourly check; once a day it emits
+`ReviewRequested` and asks for the daily review. It does not listen to swaps, so a busy pool does not
+burn REACT: in practice it spends about 1.35 REACT a day. Its deployer can stop the clock, point it at
+a new guard and take back the REACT it holds.
 
-v1.0 (18 Nov, below) is still on chain: PositionGuard `0x249f0A7145Fa806F64DdeE142b7F8453152b2f15`,
-GuardReactive `0x339c03A3De7d128C2b04ee54A90f5bD285fBc7e8` (reacts to every swap, no REACT withdraw).
+Retired: v1.1 `PositionGuard` `0x426B54428325Cc674a7f97D435CB0Dff160C01Dd` (no positions left),
+v1.0 `PositionGuard` `0x249f0A7145Fa806F64DdeE142b7F8453152b2f15` and `GuardReactive`
+`0x339c03A3De7d128C2b04ee54A90f5bD285fBc7e8`.
 
-### Mainnet full loop (18 Nov 2026)
+## Full loops on mainnet
 
-Position #3562712, WETH/USDC CL50 on Aero, about $20 of USDC put in through the page.
+Position #5069066, WETH/USDC on Aero, about $10 of USDC put in through the page. Every callback
+below was sent by the clock on Reactive; nobody signed anything on Base.
 
-1. Origin event on Base: deposit, `Watch` emitted:
-   [`0xbb487a54…c489`](https://basescan.org/tx/0xbb487a54508995787231d053293c6509c33c28cc9dfa7a35267d9498149fc489)
-2. `GuardReactive` on Reactive picks up `Watch` and subscribes to the pool's swaps
-   (`watchedCount(pool) = 1`).
-3. Reactive's Cron10000 tick at 21:02:37 UTC triggers the daily review; the callback lands on Base:
-   [`0x3a5602ca…6a10`](https://basescan.org/tx/0x3a5602ca74498fc797e995a39b654a99b338987e65a419c1c784603e80456a10)
-   `Reviewed(3562712, hold $19.7524, position $19.7516, AERO $0.0102, behind=false)`.
+| # | What happened | Reactive (1597) | Base (8453) |
+|---|---|---|---|
+| 0 | 26 Nov 14:37 UTC: USDC in, the guard opens and stakes the position | — | `Deposited` [0xfc31734a…3bceb](https://basescan.org/tx/0xfc31734ac30385a31c1acde708687eab573028f0da21d371e04da2400ed3bceb) |
+| 1 | 26 Nov 21:49 UTC: first daily review. Hold $9.8948, position $9.8939, AERO $0.0116, stays open | — | `Reviewed` [0x2743f90a…04dd9](https://basescan.org/tx/0x2743f90a53375cc801c37d369c3f72b96d477673b76a1b69ad5ace343e904dd9) |
+| 2 | 27 Nov 15:19 UTC: hourly check, 30-min average price left the range (tick −202221), grace clock starts | `CheckRequested` [0x81d47399…cb087](https://reactscan.net/tx/0x81d47399c55322a08ae5522f3f3389e6e61815779040df2b5ea77a40780cb087) | `WentOut` [0xd133a4e1…3a5a0](https://basescan.org/tx/0xd133a4e1894dc9b38ec5f315bc68c4efb152538a00bdb56e8cfd5dbc1a23a5a0) |
+| 3 | 27 Nov 16:25 UTC: hourly check, average price back in range (tick −202114) before the grace period ran out, clock reset | `CheckRequested` [0x8f715ed5…98d85](https://reactscan.net/tx/0x8f715ed5db46455abbcb14eb5e237a53574ea501306dfe170a0afd81e0098d85) | `CameBack` [0x38bb1032…3b6f8](https://basescan.org/tx/0x38bb1032333844ec89fbcd4ad7e53999742b08e1e92dc5a5c198abf43d03b6f8) |
+| 4 | 27 Nov 21:51 UTC: daily review. The pool paid about 1.01% a day less than its price swings cost, so the guard closed the position, swapped into USDC and parked 9.72 USDC for the owner | `ReviewRequested` [0x96dfd58a…9d2fe](https://reactscan.net/tx/0x96dfd58a3056af87ca27bffe48209764e73ae7f586c59ee5d4b2b721af29d2fe) | `NetExitDue`, `Reviewed(closed=true)`, `Closed`, `Parked` [0x124b184d…d881f](https://basescan.org/tx/0x124b184d8a7d09665f5584bed8b2f230781805c3120f4eefe2f7fc18d9ad881f) |
+
+Each Reactive request lands about 2 seconds before its callback on Base. The 9.72 USDC are still
+parked, waiting for a WETH/USDC pool that pays again.
+
+Earlier, v1.1 closed a position by itself after 3.5 h out of range and sent the coins and AERO
+straight to the owner: `WentOut`
+[0x53c85dac…b192](https://basescan.org/tx/0x53c85daca1712ef873dea072b92a69d03a32070fe97ae6e3504cd6a15361b192),
+`Closed` [0x2c9e109b…e97b](https://basescan.org/tx/0x2c9e109bce994c487da982138acdd593f079fe258b5dc0e8f2f9159ef641e97b).
 
 ## How it works
 
 ```
-Base                                   Reactive Network
-┌───────────────────┐  Watch event    ┌──────────────────┐
-│ PositionGuard     │ ──────────────► │ GuardReactive    │
-│ holds the NFT,    │                 │ remembers range  │
-│ stakes in gauge   │                 │ and grace period │
-└───────────────────┘                 └──────────────────┘
-┌───────────────────┐  Swap events             │
-│ Slipstream pool   │ ────────────────────────►│ out of range
-└───────────────────┘                          │ longer than grace?
-┌───────────────────┐  callback                │
-│ PositionGuard     │ ◄────────────────────────┘
-│ closeByReactive() │ → tokens, fees and AERO to the owner
-└───────────────────┘
+Reactive Network                         Base
+┌──────────────────┐ Cron1000 (~17 min)
+│ GuardReactive    │◄──── system
+│ hour passed?     │── CheckRequested ──► PositionGuard.check()
+│ day passed?      │── ReviewRequested ─► PositionGuard.review()
+└──────────────────┘                        │
+                                            ├─ snapshots of price and pool pay (GuardMeter)
+                                            ├─ out of range longer than grace → close
+                                            ├─ behind holding > limit, or pays < swings → close
+                                            ├─ close → swap to USDC → Parked (re-entry on) or to the owner
+                                            └─ parked + a pool of the pair pays again → re-enter
 ```
 
-1. `PositionGuard.deposit(tokenId, stake, graceSeconds)` takes the position NFT, stakes it in
-   the pool's gauge and emits `Watch`.
-2. `GuardReactive` sees `Watch`, stores the range and subscribes to the pool's `Swap` events.
-3. On every swap it compares the pool's tick with the range. The first swap outside the range
-   starts the clock; a swap back inside resets it.
-4. When a swap finds the price still outside after the grace period, `GuardReactive` requests a
-   callback, and `PositionGuard.closeByReactive` unstakes, removes all liquidity and sends
-   everything to the owner.
+1. **Entry.** `open` (through the page) takes USDC or WETH, picks the pool of the pair that earned
+   the most net of price swings in the last readings, opens a position around the current price and
+   stakes it in the pool's gauge. `deposit` takes a position NFT you already have.
+2. **Hourly check.** Records price and pay snapshots, starts or resets the out-of-range clock, and
+   closes once the price has stayed out for longer than the owner's grace period.
+3. **Daily review.** Values the position and the AERO earned against holding the original coins,
+   measures the pool's pay against the cost of its price swings, and closes when the owner's limits
+   are crossed. A close waits if the current price is far from its average (`CloseDeferred`), so a
+   single pushed block cannot force a bad exit.
+4. **Parking and re-entry** (if the owner turned re-entry on). A close swaps into USDC and parks it for the owner.
+   The guard re-enters by itself only after two readings at least 20 h apart show a pool of the pair
+   paying again.
 
 ## Who can do what
 
-- **The owner** can take the position back untouched (`withdraw`) or close it (`close`) at any time.
-- **The Reactive contract** can only ask for a close, and a close pays only the owner. The worst
-  it can do is close a position early. It can never move funds anywhere else.
-- **Nobody else** can do anything.
+- **The owner** can take the position back untouched (`withdraw`), close it now (`close`), take the
+  parked USDC (`takeParked`) and change the limits (`setMaxLoss`, `setNetExit`) at any time.
+- **The Reactive clock** can only ask for the check and the review. Every close pays only the owner
+  or parks for the owner. It can never send funds anywhere else.
+- **Nobody else** can do anything with a position.
 
-## Contracts
+## Run it yourself
 
-| File | Chain | What it does |
-|---|---|---|
-| `src/PositionGuard.sol` | Base | Holds and stakes positions, closes them for the owner |
-| `src/GuardReactive.sol` | Reactive | Watches swaps, requests the close |
-| `src/testnet/Probe.sol` | Sepolia | Minimal stand-ins used to prove the round trip on testnet |
+Use the deployed guard: open the [page](https://araxis33.github.io/lp-guard/), connect a wallet on
+Base, enter an amount of USDC or WETH, sign. The position shows up with its status and the parked
+balance; the same page withdraws.
 
-## Testnet proof
-
-The full round trip (event on the origin chain, reaction on Reactive, callback on the origin
-chain) ran on 12 Nov 2026 with Ethereum Sepolia as origin and Lasna as the Reactive testnet.
-The position was closed 96 seconds after the price left the range, with a 60 second grace period.
-
-- `GuardReactive` (Lasna): `0x4c4c214e0F5Cce22bcC8845943813A6f5BFA7A78`
-- `ProbeGuard` (Sepolia): `0x89e1475F89130288d34e9233EcFc4b5f82970F06`
-- `ProbePool` (Sepolia): `0xEB30695d6188a4B8F8c35F975203F1D517daeE8e`
-- The swap on Sepolia that triggered the close request:
-  `0xb2528f6edaac91170407c87d6f7004a448ef96731bc11139c9451b8edde7822a`
-
-The whole run cost 0.062 lREACT on the Reactive side (subscriptions and three reactions).
-
-To repeat it, put `TEST_PRIVATE_KEY`, `TEST_ADDRESS`, `ORIGIN_RPC` and `LASNA_RPC` in `.env`, then:
+Deploy your own copy:
 
 ```shell
-script/probe.sh fund 0.03ether   # Sepolia ETH -> lREACT
-script/probe.sh deploy
-script/probe.sh run
+# .env.live: LIVE_PRIVATE_KEY, LIVE_ADDRESS (a deploy-only wallet with ETH on Base and REACT on Reactive)
+RX_VALUE=20ether CB_VALUE=0.0005ether script/live.sh deploy   # GuardReactive with 20 REACT, callback reserve 0.0005 ETH
+STATE=.live-state script/live.sh status                         # clock, REACT left, debts, positions
+script/live.sh stop                                             # stop the clock
+script/live.sh withdraw 5                                       # take 5 REACT back from the clock
 ```
+
+`deploy` creates `GuardReactive` on Reactive, then `PoolMath`, `GuardMeter`, `GuardExt` and
+`PositionGuard` on Base, wires them together, funds the callback reserve and starts the clock. It
+saves every address in the state file, so a rerun continues where it stopped.
 
 ## Tests
 
 ```shell
-forge test
+BASE_RPC_URL=<a Base RPC> forge test
 ```
 
-`test/GuardReactive.t.sol` covers the watching logic. `test/PositionGuard.fork.t.sol` runs
-against a fork of Base with a real Slipstream position and gauge (set `BASE_RPC_URL` to use
-your own RPC).
+117 tests. `test/GuardReactive.t.sol` covers the clock. The `*.fork.t.sol` suites run against a fork
+of Base with real Aero pools and gauges: entry and pool choice (`Pay`, `Price`), the hourly check
+(`Check`, `Loss`), the daily review and moves (`Review`, `Move`), parking and re-entry (`Park`), a
+full lifecycle (`Lifecycle`), and the v1.3 compounding module (`Compound`). A public RPC rate-limits
+the fork tests; run with `--threads 1` or rerun the failed ones with `--rerun`.
 
 ## Known limits
 
-- A close is only checked when someone swaps in the pool. In a pool with no swaps nothing happens.
-- The close removes liquidity without a minimum-amount check.
-- At most 40 watched positions per pool.
-- The close returns the two pool tokens as they are. It does not swap them into one token.
+- Not audited. Small amounts only.
+- An NFT sent to the guard with a plain `transferFrom` (not through `deposit`) has no owner on
+  record. Always use the page or `deposit`.
+- The exit swap into USDC runs with its own gas budget and can fail when the price is being pushed
+  (`ExitSwapFailed`); the two coins are then parked as they are.
+- A pool needs swaps for its pay and price readings to move; a quiet pool is measured slowly.
+
+## Next (in the repo, not deployed)
+
+v1.3 adds `GuardCompound`: during the hourly check, at most once every 20 h and only above the
+owner's threshold, it claims AERO, swaps it into the pair and adds it back to the position. It is
+code and fork tests only; the live guard stays on v1.2 for the buildathon.
+
+## Testnet proof (12 Nov 2026)
+
+The first round trip ran on Ethereum Sepolia with Lasna as the Reactive testnet: the position was
+closed 96 seconds after the price left the range, with a 60 second grace period, for 0.062 lREACT.
+`GuardReactive` (Lasna) `0x4c4c214e0F5Cce22bcC8845943813A6f5BFA7A78`, `ProbeGuard` (Sepolia)
+`0x89e1475F89130288d34e9233EcFc4b5f82970F06`, triggering swap
+`0xb2528f6edaac91170407c87d6f7004a448ef96731bc11139c9451b8edde7822a`. Repeat with
+`script/probe.sh fund 0.03ether`, `deploy`, `run`.
 
 ## License
 
