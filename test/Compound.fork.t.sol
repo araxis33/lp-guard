@@ -123,7 +123,7 @@ contract CompoundForkTest is Test {
         uint128 l1 = _liq(id);
         assertGt(l1, l0, "liquidity grew");
         assertEq(INonfungiblePositionManager(NPM).ownerOf(id), ICLPool(pool).gauge(), "staked again");
-        (,,uint64 at) = guard.compoundOf(id);
+        (,, uint64 at) = guard.compoundOf(id);
         assertEq(at, clock, "compound recorded");
         console2.log("liquidity +bps:", uint256(l1 - l0) * 10_000 / l0);
         console2.log("leftover to owner t0/t1:", IERC20(t0).balanceOf(user) - u0, IERC20(t1).balanceOf(user) - u1);
@@ -325,13 +325,14 @@ interface IGuardStep {
 
 contract Pusher {
     function swap(address pool, bool zeroForOne, uint256 amountIn) external {
-        ICLPool(pool).swap(
-            address(this),
-            zeroForOne,
-            int256(amountIn),
-            zeroForOne ? 4295128740 : 1461446703485210103287273052203988822378723970341,
-            ""
-        );
+        ICLPool(pool)
+            .swap(
+                address(this),
+                zeroForOne,
+                int256(amountIn),
+                zeroForOne ? 4295128740 : 1461446703485210103287273052203988822378723970341,
+                ""
+            );
     }
 
     function uniswapV3SwapCallback(int256 a0, int256 a1, bytes calldata) external {

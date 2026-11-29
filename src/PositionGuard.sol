@@ -54,7 +54,9 @@ contract PositionGuard is GuardCore {
     fallback() external payable {
         bytes4 sig = msg.sig;
         address e = sig == IExt.open.selector || sig == IExtSelf.enterParked.selector
-            || sig == IExtSelf.moveExec.selector ? ext : ext2;
+            || sig == IExtSelf.moveExec.selector
+            ? ext
+            : ext2;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
             calldatacopy(ptr, 0, calldatasize())
