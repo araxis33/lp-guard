@@ -37,6 +37,14 @@ Page: https://araxis33.github.io/lp-guard/ · What is on chain and what is not: 
 | `PoolMath` (library) | Base 8453 | `0x692e061A6Cc574cEf3b64bAed4F0f4F1D335d03b` |
 | `GuardReactive` (the clock) | Reactive 1597 | `0xAC3987961BD8e05b707D984023014Af6F4260bac` |
 
+All five are verified with an exact match on [Sourcify](https://sourcify.dev) from the deployed v1.2
+source (commit `016d379`): [PositionGuard](https://repo.sourcify.dev/8453/0x6D8515f34F020b5D274B5B08b2322Ae41E0b5E85),
+[GuardExt](https://repo.sourcify.dev/8453/0xc3947bD337ba350fB6393b83BA8dF3d3fC57ef39),
+[GuardMeter](https://repo.sourcify.dev/8453/0xDe2F195DfBe40b903a72a6e791515079b27d93ea),
+[PoolMath](https://repo.sourcify.dev/8453/0x692e061A6Cc574cEf3b64bAed4F0f4F1D335d03b),
+[GuardReactive](https://repo.sourcify.dev/1597/0xAC3987961BD8e05b707D984023014Af6F4260bac)
+(Reactscan shows this source in the contract's Code tab).
+
 `GuardReactive` subscribes to Reactive's `Cron1000` event (about every 17 minutes). When an hour has
 passed it emits `CheckRequested` and asks the guard on Base for the hourly check; once a day it emits
 `ReviewRequested` and asks for the daily review. It does not listen to swaps, so a busy pool does not
