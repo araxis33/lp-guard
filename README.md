@@ -57,19 +57,29 @@ v1.0 `PositionGuard` `0x249f0A7145Fa806F64DdeE142b7F8453152b2f15` and `GuardReac
 
 ## Full loops on mainnet
 
-Position #5069066, WETH/USDC on Aero, about $10 of USDC put in through the page. Every callback
+Position #5069066, WETH/USDC on Aero, 0.00608 WETH (about $10) put in by the owner with `open`; the guard swapped half into USDC itself. Every callback
 below was sent by the clock on Reactive; nobody signed anything on Base.
 
 | # | What happened | Reactive (1597) | Base (8453) |
 |---|---|---|---|
-| 0 | 26 Nov 14:37 UTC: USDC in, the guard opens and stakes the position | — | `Deposited` [0xfc31734a…3bceb](https://basescan.org/tx/0xfc31734ac30385a31c1acde708687eab573028f0da21d371e04da2400ed3bceb) |
+| 0 | 26 Nov 14:37 UTC: 0.00608 WETH in, the guard swaps half into USDC, opens and stakes the position | — | `Deposited` [0xfc31734a…3bceb](https://basescan.org/tx/0xfc31734ac30385a31c1acde708687eab573028f0da21d371e04da2400ed3bceb) |
 | 1 | 26 Nov 21:49 UTC: first daily review. Hold $9.8948, position $9.8939, AERO $0.0116, stays open | — | `Reviewed` [0x2743f90a…04dd9](https://basescan.org/tx/0x2743f90a53375cc801c37d369c3f72b96d477673b76a1b69ad5ace343e904dd9) |
 | 2 | 27 Nov 15:19 UTC: hourly check, 30-min average price left the range (tick −202221), grace clock starts | `CheckRequested` [0x81d47399…cb087](https://reactscan.net/tx/0x81d47399c55322a08ae5522f3f3389e6e61815779040df2b5ea77a40780cb087) | `WentOut` [0xd133a4e1…3a5a0](https://basescan.org/tx/0xd133a4e1894dc9b38ec5f315bc68c4efb152538a00bdb56e8cfd5dbc1a23a5a0) |
 | 3 | 27 Nov 16:25 UTC: hourly check, average price back in range (tick −202114) before the grace period ran out, clock reset | `CheckRequested` [0x8f715ed5…98d85](https://reactscan.net/tx/0x8f715ed5db46455abbcb14eb5e237a53574ea501306dfe170a0afd81e0098d85) | `CameBack` [0x38bb1032…3b6f8](https://basescan.org/tx/0x38bb1032333844ec89fbcd4ad7e53999742b08e1e92dc5a5c198abf43d03b6f8) |
 | 4 | 27 Nov 21:51 UTC: daily review. The pool paid about 1.01% a day less than its price swings cost, so the guard closed the position, swapped into USDC and parked 9.72 USDC for the owner | `ReviewRequested` [0x96dfd58a…9d2fe](https://reactscan.net/tx/0x96dfd58a3056af87ca27bffe48209764e73ae7f586c59ee5d4b2b721af29d2fe) | `NetExitDue`, `Reviewed(closed=true)`, `Closed`, `Parked` [0x124b184d…d881f](https://basescan.org/tx/0x124b184d8a7d09665f5584bed8b2f230781805c3120f4eefe2f7fc18d9ad881f) |
 
-Each Reactive request lands about 2 seconds before its callback on Base. The 9.72 USDC are still
-parked, waiting for a WETH/USDC pool that pays again.
+How to read a row: the source event of every hourly and daily loop is Reactive's own system
+`Cron1000` event, which the deploy script subscribes `GuardReactive` to (no event on Base starts
+it). On a tick when an hour or a day has passed, `GuardReactive` emits `CheckRequested` or
+`ReviewRequested` in the Reactive transaction shown and, in the same transaction, sends the
+callback that lands on Base about 2 seconds later (a review goes first and resets the hourly timer). Rows 0 and 1 have
+no Reactive column: row 0 is the owner's own deposit, and the Reactive request of row 1 is not
+listed here.
+
+The 9.72 USDC are still parked (30 Nov). On 29 Nov 22:12 UTC both WETH/USDC pools paid less than
+the 0.1%/day floor, so the count of two readings 20 h apart started over; on 30 Nov 12:40 UTC
+CL100 pays +0.66%/day (a reading at that moment). If the next two daily reviews, at least 20 h
+apart, both pick CL100, the guard goes back in around 1 Dec 22:12 UTC or later. Live state: [STATUS.md](STATUS.md).
 
 Earlier, v1.1 closed a position by itself after 3.5 h out of range and sent the coins and AERO
 straight to the owner: `WentOut`
@@ -153,6 +163,8 @@ the fork tests; run with `--threads 1` or rerun the failed ones with `--rerun`.
 - The exit swap into USDC runs with its own gas budget and can fail when the price is being pushed
   (`ExitSwapFailed`); the two coins are then parked as they are.
 - A pool needs swaps for its pay and price readings to move; a quiet pool is measured slowly.
+- Re-entry needs two daily readings in a row above the floor: one day below it starts the count
+  over, so parked coins can wait several days for a pool that pays only on and off.
 
 ## Next (in the repo, not deployed)
 
