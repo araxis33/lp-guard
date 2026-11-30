@@ -5,7 +5,7 @@ import {Test, Vm, console2} from "forge-std/Test.sol";
 import {PositionGuard} from "../src/PositionGuard.sol";
 import {IGuard, GuardDeploy} from "./GuardAll.sol";
 import {GuardCore} from "../src/GuardCore.sol";
-import {INonfungiblePositionManager, ICLPool, IERC20} from "../src/interfaces/IAero.sol";
+import {INonfungiblePositionManager, ICLPool, IERC20, ISugarHelper} from "../src/interfaces/IAero.sol";
 
 interface IERC20Approve {
     function approve(address spender, uint256 amount) external returns (bool);
@@ -26,7 +26,10 @@ contract ReviewForkTest is Test {
     address stranger = makeAddr("stranger");
 
     function setUp() public {
-        vm.createSelectFork(vm.envOr("BASE_RPC_URL", string("https://base-rpc.publicnode.com")), 56_197_000);
+        vm.createSelectFork(
+            vm.envOr("BASE_RPC_URL", string("https://base-rpc.publicnode.com")),
+            vm.envOr("FORK_BLOCK", uint256(56_197_000))
+        );
         guard = GuardDeploy.deploy(NPM, AERO, proxy, reactive, SUGAR);
     }
 
@@ -55,7 +58,9 @@ contract ReviewForkTest is Test {
     }
     // ---- daily review: position against simply holding ----
 
-    uint256 constant PUSH = 400e18; // WETH sold into the pool to move the price
+    /// How far a push moves the price, in ticks (CL200: 200 ticks a spacing, the test range is ±5 spacings).
+    /// Set in ticks, not in coins, so the tests mean the same on any block, however deep the pool is.
+    int24 constant PUSH = 400;
 
     function _openWithLimit(uint16 maxLossBps) internal returns (uint256 id) {
         deal(AERO, user, 1_000e18);
@@ -69,14 +74,25 @@ contract ReviewForkTest is Test {
         vm.stopPrank();
     }
 
-    /// Someone sells a lot of WETH into the pool: AERO gets dearer, the position drifts from holding.
-    function _pushPrice(uint256 wethIn) internal {
+    /// Someone trades the price `ticks` away (positive: WETH in, AERO gets dearer). The swap stops at the
+    /// target price, so the move does not depend on how much liquidity the pool has on this block.
+    function _pushPrice(int24 ticks) internal {
         (, int24 before) = _slot0();
-        Swapper s = new Swapper();
-        deal(WETH, address(s), wethIn);
-        s.swap(POOL, false, wethIn); // token1 (WETH) in
+        _pushToPrice(ISugarHelper(SUGAR).getSqrtRatioAtTick(before + ticks));
         (, int24 afterTick) = _slot0();
-        console2.log("price pushed by ticks:", uint256(int256(afterTick - before)));
+        console2.log("price pushed by ticks:", int256(afterTick - before));
+    }
+
+    /// Trades the price exactly to `target` (WETH in moves it up, AERO in moves it down).
+    function _pushToPrice(uint160 target) internal {
+        (uint160 now_,) = _slot0();
+        if (target == now_) return;
+        bool aeroIn = target < now_;
+        Swapper s = new Swapper();
+        deal(aeroIn ? AERO : WETH, address(s), 1e30);
+        s.swapTo(POOL, aeroIn, 1e30, target);
+        (uint160 landed,) = _slot0();
+        assertEq(landed, target, "the push must land exactly on its price");
     }
 
     /// On a fork nobody runs the gauge's epoch distribution, so no new AERO accrues here; this
@@ -117,6 +133,35 @@ contract ReviewForkTest is Test {
         assertEq(INonfungiblePositionManager(NPM).ownerOf(id), user, "empty NFT back");
         assertGt(IERC20(WETH).balanceOf(user), wethBefore, "tokens back to the owner");
         assertEq(guard.reviewCount(), 0, "off the review list");
+    }
+
+    /// The owner's live position runs with a 3% limit: a move that leaves it less than 3% behind
+    /// holding keeps it, a bigger one closes it.
+    function test_review_threePercentLimit_smallMoveKeeps() public {
+        uint256 id = _openWithLimit(300);
+        _pushPrice(PUSH);
+        vm.warp(vm.getBlockTimestamp() + 31 minutes);
+        (uint256 hold, uint256 pos, uint256 aeroV) = guard.standing(id);
+        console2.log("3% limit, small move - hold / position + AERO:", hold, pos + aeroV);
+        assertGt(pos + aeroV, hold * 9700 / 10_000, "less than 3% behind holding");
+        vm.prank(user);
+        guard.review(id);
+        (address owner,,,,,,) = guard.guarded(id);
+        assertEq(owner, user, "kept: inside the 3% limit");
+    }
+
+    function test_review_threePercentLimit_bigMoveCloses() public {
+        uint256 id = _openWithLimit(300);
+        _pushPrice(2_400); // about 27% up: far out of the range
+        vm.warp(vm.getBlockTimestamp() + 31 minutes);
+        (uint256 hold, uint256 pos, uint256 aeroV) = guard.standing(id);
+        console2.log("3% limit, big move - hold / position + AERO:", hold, pos + aeroV);
+        assertLt(pos + aeroV, hold * 9700 / 10_000, "more than 3% behind holding");
+        vm.prank(user);
+        guard.review(id);
+        (address owner,,,,,,) = guard.guarded(id);
+        assertEq(owner, address(0), "closed at the owner's 3% limit");
+        assertEq(INonfungiblePositionManager(NPM).ownerOf(id), user, "empty NFT back");
     }
 
     function test_review_withoutLimit_onlyReports() public {
@@ -220,14 +265,10 @@ contract ReviewForkTest is Test {
     /// The price swings hard every hour for five hours (a snapshot after each swing), then the
     /// pay window fills up: the guard has measured pay, swings and the AERO price.
     function _swingForHours() internal {
-        Swapper s = new Swapper();
+        (uint160 low, int24 t) = _slot0();
+        uint160 high = ISugarHelper(SUGAR).getSqrtRatioAtTick(t + PUSH);
         for (uint256 i = 0; i < 5; i++) {
-            if (i % 2 == 0) {
-                deal(WETH, address(s), PUSH);
-                s.swap(POOL, false, PUSH); // WETH in: AERO dearer
-            } else {
-                s.swap(POOL, true, IERC20(AERO).balanceOf(address(s))); // the AERO back: price returns
-            }
+            _pushToPrice(i % 2 == 0 ? high : low); // up (AERO dearer), then back to where it started
             vm.warp(vm.getBlockTimestamp() + 61 minutes); // the 30-minute average follows
             guard.meter().snap(POOL);
         }
@@ -343,6 +384,10 @@ contract ReviewForkTest is Test {
 
 /// Swaps in a pool directly, paying in the callback.
 contract Swapper {
+    function swapTo(address pool, bool zeroForOne, uint256 amountIn, uint160 limit) external {
+        ICLPool(pool).swap(address(this), zeroForOne, int256(amountIn), limit, "");
+    }
+
     function swap(address pool, bool zeroForOne, uint256 amountIn) external {
         ICLPool(pool)
             .swap(

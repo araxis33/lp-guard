@@ -6,7 +6,7 @@ import {PositionGuard} from "../src/PositionGuard.sol";
 import {IGuard, GuardDeploy} from "./GuardAll.sol";
 import {GuardCore} from "../src/GuardCore.sol";
 import {PoolMath} from "../src/lib/PoolMath.sol";
-import {INonfungiblePositionManager, IERC20} from "../src/interfaces/IAero.sol";
+import {INonfungiblePositionManager, IERC20, ISugarHelper} from "../src/interfaces/IAero.sol";
 import {Swapper} from "./Review.fork.t.sol";
 
 interface IERC20Approve2 {
@@ -29,7 +29,10 @@ contract CheckForkTest is Test {
     uint256 clock;
 
     function setUp() public {
-        vm.createSelectFork(vm.envOr("BASE_RPC_URL", string("https://base-rpc.publicnode.com")), 56_197_000);
+        vm.createSelectFork(
+            vm.envOr("BASE_RPC_URL", string("https://base-rpc.publicnode.com")),
+            vm.envOr("FORK_BLOCK", uint256(56_197_000))
+        );
         guard = GuardDeploy.deploy(NPM, AERO, proxy, reactive, SUGAR);
         clock = vm.getBlockTimestamp();
     }
@@ -65,10 +68,32 @@ contract CheckForkTest is Test {
         vm.stopPrank();
     }
 
-    function _push(bool wethIn, uint256 amount) internal {
+    function _tick() internal view returns (int24 t) {
+        (bool ok, bytes memory ret) = POOL.staticcall(abi.encodeWithSignature("slot0()"));
+        require(ok, "slot0");
+        (, t) = abi.decode(ret, (uint160, int24));
+    }
+
+    /// Trades the price to `target` (token0 = AERO, token1 = WETH; WETH in moves the tick up). The swap
+    /// stops at the target price, so the move does not depend on the pool's depth on this block.
+    function _sqrtP() internal view returns (uint160 p) {
+        (bool ok, bytes memory ret) = POOL.staticcall(abi.encodeWithSignature("slot0()"));
+        require(ok, "slot0");
+        (p,) = abi.decode(ret, (uint160, int24));
+    }
+
+    function _pushTo(uint160 target) internal {
+        uint160 now_ = _sqrtP();
+        if (target == now_) return;
+        bool aeroIn = target < now_;
         Swapper s = new Swapper();
-        deal(wethIn ? WETH : AERO, address(s), amount);
-        s.swap(POOL, !wethIn, amount); // token0 = AERO, token1 = WETH
+        deal(aeroIn ? AERO : WETH, address(s), 1e30);
+        s.swapTo(POOL, aeroIn, 1e30, target);
+        assertEq(_sqrtP(), target, "the push must land exactly on its price");
+    }
+
+    function _push(int24 ticks) internal {
+        _pushTo(ISugarHelper(SUGAR).getSqrtRatioAtTick(_tick() + ticks));
     }
 
     function _check() internal {
@@ -90,10 +115,10 @@ contract CheckForkTest is Test {
         assertEq(guard.meter().snapsOf(POOL).length, 1, "a snapshot is kept at the deposit");
         _check();
         assertEq(guard.meter().snapsOf(POOL).length, 1, "not twice within the hour");
-        _push(true, 20e18);
+        _push(100);
         _skip(1 hours);
         _check();
-        _push(false, 20_000e18);
+        _push(-100);
         _skip(1 hours);
         uint256 g0 = gasleft();
         _check();
@@ -105,7 +130,7 @@ contract CheckForkTest is Test {
 
     function test_check_closesAfterTheGracePeriodOutOfRange_andSendsAllToTheOwner() public {
         uint256 id = _open(1, 3 hours);
-        _push(true, 400e18);
+        _push(600); // three tick spacings: out of a ±1-spacing range
         _skip(31 minutes); // the 30-minute average now sits at the new price
         _check();
         (uint32 grace, uint64 outSince) = guard.rangeWatch(id);
@@ -137,13 +162,14 @@ contract CheckForkTest is Test {
 
     function test_check_priceComingBack_resetsTheClock() public {
         uint256 id = _open(1, 3 hours);
-        _push(true, 400e18);
+        uint160 start = _sqrtP(); // the exact price the position opened at
+        _push(600); // three tick spacings: out of a ±1-spacing range
         _skip(31 minutes);
         _check();
         (, uint64 outSince) = guard.rangeWatch(id);
         assertGt(outSince, 0, "out");
 
-        _push(false, 400_000e18); // AERO sold back in: the price returns
+        _pushTo(start); // AERO sold back in: the price returns to where the position opened
         _skip(31 minutes);
         _check();
         (, outSince) = guard.rangeWatch(id);
@@ -155,7 +181,7 @@ contract CheckForkTest is Test {
 
     function test_check_withoutGrace_neverCloses() public {
         uint256 id = _open(1, 0);
-        _push(true, 400e18);
+        _push(600); // three tick spacings: out of a ±1-spacing range
         _skip(31 minutes);
         _check();
         _skip(5 hours);

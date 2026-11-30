@@ -149,7 +149,7 @@ saves every address in the state file, so a rerun continues where it stopped.
 BASE_RPC_URL=<a Base RPC> forge test
 ```
 
-117 tests. `test/GuardReactive.t.sol` covers the clock. The `*.fork.t.sol` suites run against a fork
+119 tests. The fork suites pin block 56,197,000; `FORK_BLOCK=<n>` runs them on any other block (price moves in the tests are set in ticks, so they mean the same however deep the pool is). `test/GuardReactive.t.sol` covers the clock. The `*.fork.t.sol` suites run against a fork
 of Base with real Aero pools and gauges: entry and pool choice (`Pay`, `Price`), the hourly check
 (`Check`, `Loss`), the daily review and moves (`Review`, `Move`), parking and re-entry (`Park`), a
 full lifecycle (`Lifecycle`), and the v1.3 compounding module (`Compound`). A public RPC rate-limits
