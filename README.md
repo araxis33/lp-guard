@@ -125,35 +125,81 @@ Reactive Network                         Base
 
 ## Run it yourself
 
-Use the deployed guard: open the [page](https://araxis33.github.io/lp-guard/), connect a wallet on
-Base, enter an amount of USDC or WETH, sign. The position shows up with its status and the parked
-balance; the same page withdraws.
+**Use the deployed guard (no setup).** You need a wallet on Base with a little ETH for gas and
+some USDC or WETH.
 
-Deploy your own copy:
+1. Open the [page](https://araxis33.github.io/lp-guard/) and connect the wallet on Base.
+2. Choose to pay with USDC or WETH, choose the pair (WETH/USDC on Aero) and type an amount; the
+   page says the smallest amount it accepts. The guard picks the pool of the pair itself, and the
+   page turns re-entry on.
+3. Sign the approval if the wallet asks, then sign `open`. The page then asks for one more
+   signature, the exit rule (`setNetExit`: close when the pool's daily net return, pay minus price
+   swings, falls below −0.10%). If you skip it, the position is still
+   guarded and the page shows a button to set the rule later.
+4. The position appears with its status: in range or not, the daily review result, and, after an
+   automatic close, the parked coins with a **Take the coins back** button.
+5. Watch the guard work on its own: your position's events (`WentOut`, `CameBack`, `Reviewed`,
+   `Closed`, `Parked`) show up on the guard's
+   [event log](https://basescan.org/address/0x6D8515f34F020b5D274B5B08b2322Ae41E0b5E85#events).
+   Whether it closes depends on the market; to see a close on demand, run the fork tests below.
+
+**Deploy your own copy.** Needs Bash (Git Bash on Windows), [Foundry](https://book.getfoundry.sh)
+and a deploy-only wallet with ETH on Base and REACT on Reactive (beyond the amounts below, a little
+for gas on both chains).
 
 ```shell
-# .env.live: LIVE_PRIVATE_KEY, LIVE_ADDRESS (a deploy-only wallet with ETH on Base and REACT on Reactive)
-RX_VALUE=20ether CB_VALUE=0.0005ether script/live.sh deploy   # GuardReactive with 20 REACT, callback reserve 0.0005 ETH
-STATE=.live-state script/live.sh status                         # clock, REACT left, debts, positions
-script/live.sh stop                                             # stop the clock
-script/live.sh withdraw 5                                       # take 5 REACT back from the clock
+git clone https://github.com/araxis33/lp-guard && cd lp-guard
+git checkout 016d379        # the v1.2 that is live; main also has the v1.3 module and deploys it
+git submodule update --init --recursive   # forge-std and reactive-lib-omni
+
+cat > .env.live <<'EOF'
+LIVE_PRIVATE_KEY=0x...      # deploy-only wallet
+LIVE_ADDRESS=0x...          # the address of that same key
+RX_VALUE=20ether            # REACT left on GuardReactive for the clock
+CB_VALUE=0.0005ether        # ETH deposited for callbacks on Base
+EOF
+
+script/live.sh deploy       # GuardReactive on Reactive, then PoolMath, GuardMeter, GuardExt, PositionGuard on Base
+script/live.sh status       # clock, REACT left, debts, callback reserve, positions
 ```
 
-`deploy` creates `GuardReactive` on Reactive, then `PoolMath`, `GuardMeter`, `GuardExt` and
-`PositionGuard` on Base, wires them together, funds the callback reserve and starts the clock. It
-saves every address in the state file, so a rerun continues where it stopped.
+When you are done with it:
+
+```shell
+script/live.sh stop              # stop the clock (no more ticks, no more REACT spent)
+script/live.sh withdraw 5ether   # take 5 REACT back from the clock
+```
+
+`RX_VALUE` and `CB_VALUE` must be set for every command (the script reads them first); putting them
+in `.env.live` does that. `BASE_RPC` and `REACT_RPC` override the public RPCs. `deploy` wires the
+contracts together, funds the callback reserve and starts the clock, and saves every address in the
+state file (`STATE`, default `.live-state`), so a rerun continues where it stopped. Use a new state
+file for every new deployment. If a transaction lands but the script dies before saving its
+address, add the address to the state file by hand (`RX=`, `PM=`, `MT=`, `EX=`, `PG=`) before
+running again. To use your own guard from the page, serve `web/` locally
+(`python -m http.server 8000 --directory web`) and change `CFG.guard` in `web/index.html` to your
+`PositionGuard`.
 
 ## Tests
 
 ```shell
-BASE_RPC_URL=<a Base RPC> forge test
+BASE_RPC_URL=https://base-rpc.publicnode.com forge test --threads 1
 ```
 
-119 tests. The fork suites pin block 56,197,000; `FORK_BLOCK=<n>` runs them on any other block (price moves in the tests are set in ticks, so they mean the same however deep the pool is). `test/GuardReactive.t.sol` covers the clock. The `*.fork.t.sol` suites run against a fork
+On `main`: 121 tests, the v1.2 suites, the v1.3 compounding module and the two live-contract exit tests below. The fork suites pin block 56,197,000; `FORK_BLOCK=<n>` runs them on any other block (price moves in the tests are set in ticks, so they mean the same however deep the pool is). `test/GuardReactive.t.sol` covers the clock. The `*.fork.t.sol` suites run against a fork
 of Base with real Aero pools and gauges: entry and pool choice (`Pay`, `Price`), the hourly check
 (`Check`, `Loss`), the daily review and moves (`Review`, `Move`), parking and re-entry (`Park`), a
 full lifecycle (`Lifecycle`), and the v1.3 compounding module (`Compound`). A public RPC rate-limits
 the fork tests; run with `--threads 1` or rerun the failed ones with `--rerun`.
+
+`test/LiveExit.fork.t.sol` runs against the contracts that are live (forks of Base and Reactive at
+the latest blocks, `BASE_RPC` / `REACT_RPC`; pin with `LIVE_BLOCK` / `REACT_BLOCK`; nothing is sent):
+the owner of position 5069066 takes the parked coins back from the live guard, exactly the amounts
+in its `Unparked` event, a stranger cannot, and nothing can be taken twice; the deployer stops the
+live clock (the test checks the `unsubscribe` call to Reactive's system contract and the cleared
+clock) and takes REACT back, and a stranger cannot. The parked-coins test holds only while the
+coins are still parked; after re-entry, pin a block before it. These owner exits have not been run on mainnet: the parked coins
+are still the owner's live position.
 
 ## Known limits
 
