@@ -197,7 +197,9 @@ deploy)
     # the factory is committed to the hub's nonce (the factory would otherwise point at a hub that never exists)
     HUB_CODE=$(python -I -c "import json,sys; print(json.load(open(sys.argv[1]))['bytecode']['object'])" out/TimerHub.sol/TimerHub.json)
     HUB_ARGS=$(read_ abi-encode 'c(uint256,address,uint256,uint256,address)' 8453 "$FA_PRED" "$(cast to-wei ${REG_FEE%ether})" "$(cast to-wei ${MIN_START%ether})" $REACT_BRIDGE)
-    cast estimate --from "$SIGNER" --value "$HUB_VALUE" --rpc-url "$REACT_RPC" --create "${HUB_CODE}${HUB_ARGS#0x}" >/dev/null 2>&1 \
+    # raw eth_estimateGas: `cast estimate` sends fields some nodes (and anvil forks of Reactive) reject
+    HUB_WEI=$(cast to-hex "$(cast to-wei ${HUB_VALUE%ether})")
+    cast rpc eth_estimateGas "{\"from\":\"$SIGNER\",\"value\":\"$HUB_WEI\",\"data\":\"${HUB_CODE}${HUB_ARGS#0x}\"}" --rpc-url "$REACT_RPC" >/dev/null 2>&1 \
       || { echo "the hub's constructor would fail on Reactive now: not deploying the factory"; exit 1; }
     echo "hub constructor dry run on Reactive: ok (factory $FA_PRED)"
   fi
