@@ -19,7 +19,14 @@ contract MockSystemV2 {
         subs++;
     }
 
+    bool public failUnsub;
+
+    function setFailUnsub(bool f) external {
+        failUnsub = f;
+    }
+
     function unsubscribe(uint256, address, uint256, uint256, uint256, uint256) external {
+        require(!failUnsub, "unsub");
         unsubs++;
     }
 
@@ -440,5 +447,25 @@ contract TimerTest is Test {
         (bool ok,) = predicted.call{value: 1 ether}(""); // same block
         assertTrue(ok);
         assertEq(t.sent(), 2, "a second message in the same block gets a new id");
+    }
+
+    // ---- Codex v2 r4: a cleanup that failed is tried again ----
+
+    function test_failedUnsubscribe_isRetriedByTheNextTick() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        assertTrue(t.subCron() && t.subRetired());
+        sys.setFailUnsub(true);
+        _retiredLog(t, guard);
+        assertTrue(t.retired(), "the stop holds although cleanup failed");
+        assertTrue(t.subCron() && t.subRetired(), "both still marked");
+        uint256 n = sys.reqCount();
+        sys.setFailUnsub(false);
+        _skip(2 hours);
+        _tick(t); // a tick that still arrives
+        assertEq(sys.reqCount(), n, "no callback from a stopped clock");
+        assertFalse(t.subCron() || t.subRetired(), "cleanup done on the retry");
     }
 }

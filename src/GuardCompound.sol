@@ -471,7 +471,7 @@ contract GuardCompound is GuardCore {
         // a payer that refuses ETH leaves it here, in the reserve the owner takes back any time
         uint256 extra = address(this).balance - before;
         if (extra != 0) {
-            (bool ok,) = payable(msg.sender).call{value: extra}("");
+            (bool ok,) = payable(msg.sender).call{value: extra, gas: 50_000}("");
             if (!ok) emit FeeKept(extra);
         }
     }

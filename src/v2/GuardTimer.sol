@@ -66,6 +66,8 @@ contract GuardTimer is AbstractReactive {
     uint64 public lastCheck;
     uint64 public lastReview;
     uint256 public sent; // REACT bridge messages sent home: each gets its own id
+    bool public subRetired; // still subscribed to the guard's Retired
+    bool public subCron; // still subscribed to the Cron ticks
 
     event Started(uint64 time);
     event CheckRequested(uint64 time);
@@ -102,6 +104,7 @@ contract GuardTimer is AbstractReactive {
             emit Retired();
         } else {
             SYSTEM.subscribe(originChainId, guard_, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+            subRetired = true;
         }
         // a start or return that fails here is retried by the next delivery, anyone's poke or an announce
         try this.poke{gas: POKE_GAS}() {} catch {}
@@ -115,12 +118,23 @@ contract GuardTimer is AbstractReactive {
         else try this.poke{gas: POKE_GAS}() {} catch {}
     }
 
-    /// @dev Called by the timer on itself from `_retire`, with its own gas: a cleanup that fails leaves the stop in
-    ///      place (react() ignores every tick once retired).
-    function unsubscribeAll(bool cron) external {
+    /// @dev Called by the timer on itself, one subscription at a time with its own gas: each that fails stays
+    ///      marked and is tried again by the next tick, poke or announce (Codex v2 r4).
+    function unsubscribeOne(bool cron) external {
         if (msg.sender != address(this)) revert NotHub();
-        SYSTEM.unsubscribe(originChainId, guard, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
-        if (cron) SYSTEM.unsubscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        if (cron) {
+            SYSTEM.unsubscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+            subCron = false;
+        } else {
+            SYSTEM.unsubscribe(originChainId, guard, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+            subRetired = false;
+        }
+    }
+
+    /// @dev Retired: drops whatever subscription is still left.
+    function _cleanup() internal {
+        if (subRetired) try this.unsubscribeOne{gas: 120_000}(false) {} catch {}
+        if (subCron) try this.unsubscribeOne{gas: 120_000}(true) {} catch {}
     }
 
     /// @notice Accepts REACT (the bridge delivers the owner's REACT here) and never reverts, so a delivery is never
@@ -142,8 +156,12 @@ contract GuardTimer is AbstractReactive {
             if (address(this).balance < debt) return;
             _pay(payable(address(_SERVICE_PROVIDER)), debt);
         }
-        if (retired) _sendHome(0);
-        else if (!running) _tryStart();
+        if (retired) {
+            _cleanup();
+            _sendHome(0);
+        } else if (!running) {
+            _tryStart();
+        }
     }
 
     function _tryStart() internal {
@@ -158,6 +176,7 @@ contract GuardTimer is AbstractReactive {
         lastCheck = now_;
         lastReview = now_;
         SYSTEM.subscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        subCron = true;
         emit Started(now_);
     }
 
@@ -166,7 +185,12 @@ contract GuardTimer is AbstractReactive {
             if (!retired) _retire(LAST_BILL);
             return;
         }
-        if (retired || !running) return;
+        if (retired) {
+            // a tick that still reaches a stopped clock: its cleanup failed before, try again
+            _cleanup();
+            return;
+        }
+        if (!running) return;
         if (log_.chainId != block.chainid || log_.contractAddress != CRON || log_.topic0 != CRON_TOPIC) return;
         uint64 now_ = uint64(block.timestamp);
         // separate callbacks with their own gas: a review day still checks, and the check is asked for first
@@ -186,10 +210,9 @@ contract GuardTimer is AbstractReactive {
     function _retire(uint256 keep) internal {
         // the stop itself: committed whatever happens to the steps after it
         retired = true;
-        bool cron = running;
         running = false;
         emit Retired();
-        try this.unsubscribeAll{gas: 150_000}(cron) {} catch {}
+        _cleanup();
         if (gasleft() > POKE_GAS + 20_000) {
             try this.sendHomeKeeping{gas: POKE_GAS}(keep) {} catch {}
         }

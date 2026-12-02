@@ -58,12 +58,9 @@ contract GuardFactory {
     mapping(address guard => uint32) public everyOf;
     /// @notice When `announce` last repeated a guard's GuardCreated.
     mapping(address guard => uint64) public announcedAt;
-    /// @notice Least time between two announcements of the same guard (each one is a reaction the hub pays for,
-    ///         ~0.03-0.04 REACT), and how many a guard gets: together less than the fee its clock pays the hub.
+    /// @notice Least time between two announcements of the same guard: each one is a reaction the hub pays for
+    ///         (~0.03-0.04 REACT). No lifetime limit, so recovery is never locked out (Codex v2 r4).
     uint64 public constant ANNOUNCE_GAP = 1 days;
-    uint8 public constant MAX_ANNOUNCE = 10;
-    /// @notice Announcements each guard has used.
-    mapping(address guard => uint8) public announced;
 
     uint256 private locked = 1;
     /// @dev ETH that was in the factory before this call (never the caller's); only the rest is refunded.
@@ -212,9 +209,8 @@ contract GuardFactory {
         address owner = ownerOf[guard];
         if (owner == address(0)) revert NotGuard();
         if (msg.sender != owner) revert NotOwner();
-        if (block.timestamp < announcedAt[guard] + ANNOUNCE_GAP || announced[guard] >= MAX_ANNOUNCE) revert TooSoon();
+        if (block.timestamp < announcedAt[guard] + ANNOUNCE_GAP) revert TooSoon();
         announcedAt[guard] = uint64(block.timestamp);
-        ++announced[guard];
         emit GuardCreated(owner, guard, timerAddress(guard), everyOf[guard], IGuardV2(guard).retired());
     }
 
