@@ -133,8 +133,8 @@ contract GuardTimer is AbstractReactive {
 
     /// @dev Retired: drops whatever subscription is still left.
     function _cleanup() internal {
-        if (subRetired) try this.unsubscribeOne{gas: 120_000}(false) {} catch {}
-        if (subCron) try this.unsubscribeOne{gas: 120_000}(true) {} catch {}
+        if (subRetired) try this.unsubscribeOne{gas: 100_000}(false) {} catch {}
+        if (subCron) try this.unsubscribeOne{gas: 100_000}(true) {} catch {}
     }
 
     /// @notice Accepts REACT (the bridge delivers the owner's REACT here) and never reverts, so a delivery is never
@@ -183,6 +183,7 @@ contract GuardTimer is AbstractReactive {
     function react(LogRecord calldata log_) external onlySystem {
         if (log_.chainId == originChainId && log_.contractAddress == guard && log_.topic0 == RETIRED_TOPIC) {
             if (!retired) _retire(LAST_BILL);
+            else _cleanup(); // a Retired that still arrives: its unsubscribe failed before
             return;
         }
         if (retired) {

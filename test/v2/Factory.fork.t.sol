@@ -691,4 +691,47 @@ contract FactoryForkTest is Test {
         vm.prank(user);
         g.checkNow();
     }
+    /// One pool pushed on its own does not close for good while an alternate at least as deep disagrees.
+    function test_priceExit_onePoolPushedAlone_isDeferred() public {
+        grace = 0;
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        (, int24 now_,,,,) = ICLPool(CL50).slot0();
+        vm.prank(user);
+        g.setPriceExit(now_ - 300, now_ + 100_000, true);
+        Seller2 s = new Seller2();
+        _push(s, CL50, now_ - 500); // CL100 stays where the market is
+        // CL100 counts as a reference only if it is at least as deep as CL50
+        vm.mockCall(CL100, abi.encodeWithSelector(ICLPool.liquidity.selector), abi.encode(type(uint128).max));
+        _skip(31 minutes);
+        _check(g);
+        _skip(31 minutes);
+        vm.recordLogs();
+        _check(g);
+        (address owner,,,,,,) = g.guarded(id);
+        assertEq(owner, user, "kept: a deeper pool of the pair disagrees");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool deferred;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].topics[0] == keccak256("CloseDeferred(uint256,int24,int24)")) deferred = true;
+        }
+        assertTrue(deferred, "and says so");
+    }
+
+    /// A thinner (or dormant) alternate has no say: the exit goes through.
+    function test_priceExit_thinnerAlternate_doesNotVeto() public {
+        grace = 0;
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        (, int24 now_,,,,) = ICLPool(CL50).slot0();
+        vm.prank(user);
+        g.setPriceExit(now_ - 300, now_ + 100_000, true);
+        Seller2 s = new Seller2();
+        _push(s, CL50, now_ - 500);
+        vm.mockCall(CL100, abi.encodeWithSelector(ICLPool.liquidity.selector), abi.encode(uint128(1)));
+        _skip(31 minutes);
+        _check(g);
+        _skip(31 minutes);
+        _check(g);
+        (address owner,,,,,,) = g.guarded(id);
+        assertEq(owner, address(0), "closed: the disagreeing pool is too thin to count");
+    }
 }

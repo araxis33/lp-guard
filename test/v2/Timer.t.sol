@@ -468,4 +468,17 @@ contract TimerTest is Test {
         assertEq(sys.reqCount(), n, "no callback from a stopped clock");
         assertFalse(t.subCron() || t.subRetired(), "cleanup done on the retry");
     }
+
+    function test_repeatedRetired_retriesTheCleanup() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        sys.setFailUnsub(true);
+        _retiredLog(t, guard);
+        assertTrue(t.subRetired());
+        sys.setFailUnsub(false);
+        _retiredLog(t, guard); // the guard repeats Retired on a later callback
+        assertFalse(t.subCron() || t.subRetired(), "the repeat cleaned up");
+    }
 }

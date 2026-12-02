@@ -3,6 +3,7 @@ pragma solidity ^0.8.29;
 
 import {GuardCore} from "./GuardCore.sol";
 import {MulDiv} from "./lib/MulDiv.sol";
+import {PoolMath} from "./lib/PoolMath.sol";
 import {ICLPool, ICLGauge, IERC20, INonfungiblePositionManager} from "./interfaces/IAero.sol";
 
 /// @dev Functions of GuardExt the guard calls on itself (they reach GuardExt through `fallback`).
@@ -202,6 +203,20 @@ contract PositionGuard is GuardCore {
             return false;
         }
         if (block.timestamp < x.seenAt + TWAP_WINDOW) return false;
+        // the exit is for good: an alternate of the pair at least as deep as this pool must agree, so one pool
+        // pushed on its own cannot trigger it; a thinner (or dormant) alternate has no say (Codex v2 r4/r5)
+        address[] storage alts = alternates[tokenId];
+        uint128 own = ICLPool(g.pool).liquidity();
+        for (uint256 i = 0; i < alts.length; i++) {
+            if (ICLPool(alts[i]).liquidity() < own) continue;
+            try PoolMath.twapTick(alts[i]) returns (int24 a) {
+                int24 d = a > avg ? a - avg : avg - a;
+                if (d > 2 * MAX_SPOT_DEVIATION) {
+                    emit CloseDeferred(tokenId, spot, avg);
+                    return false;
+                }
+            } catch {}
+        }
         _px.seenAt = 0;
         emit PriceExitDue(tokenId, avg);
         _closeOut(tokenId, g);
