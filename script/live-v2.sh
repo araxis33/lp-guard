@@ -68,7 +68,7 @@ SIGNER=$(cast wallet address --private-key "$LIVE_PRIVATE_KEY" 2>/dev/null) || {
 
 # the state file belongs to one signer, these chains, this committed source tree and these constants
 [ -z "$(git status --porcelain src lib foundry.toml remappings.txt)" ] || { echo "src/, lib/ or the build settings have uncommitted changes: commit them first"; exit 1; }
-CFG=$(read_ keccak "cfg|$(lc "$SIGNER")|$BASE_ID|$REACT_ID|$(git rev-parse HEAD:src)|$(git rev-parse HEAD:lib)|$(git hash-object foundry.toml remappings.txt | tr '\n' ,)|$(forge --version 2>/dev/null | head -1)|$PROXY|$NPM|$AERO|$SUGAR|$WREACT|$BASE_BRIDGE|$REACT_BRIDGE|$KYBER|$REG_FEE|$MIN_START|$MIN_REACT|$MIN_CHECK_RESERVE|$HUB_VALUE")
+CFG=$(read_ keccak "cfg|$(lc "$SIGNER")|$BASE_ID|$REACT_ID|$BASE_RPC|$REACT_RPC|$(git rev-parse HEAD:src)|$(git rev-parse HEAD:lib)|$(git hash-object foundry.toml remappings.txt | tr '\n' ,)|$(forge --version 2>/dev/null | head -1)|$PROXY|$NPM|$AERO|$SUGAR|$WREACT|$BASE_BRIDGE|$REACT_BRIDGE|$KYBER|$REG_FEE|$MIN_START|$MIN_REACT|$MIN_CHECK_RESERVE|$HUB_VALUE")
 if [ -z "${CFG_SAVED:-}" ]; then save CFG_SAVED "$CFG"; CFG_SAVED=$CFG
 elif [ "$CFG_SAVED" != "$CFG" ]; then echo "$STATE was made with another signer/chains/source/constants: refusing to reuse it"; exit 1; fi
 
@@ -94,6 +94,15 @@ check_pm() {
   [ "$got" = "$want" ] || { echo "code at PoolMath $1 is not our PoolMath: refusing to link"; exit 1; }
 }
 
+# our code at <addr>? verify <artifact> <addr> <rpc> [library]
+verify() {
+  local c
+  c=$(cast code "$2" --rpc-url "$3" 2>/dev/null) || { echo "read failed: code at $2" >&2; exit 1; }
+  python -I script/verify_code.py "out/$1" "$c" ${4:-} || { echo "code at $2 is not our $1: refusing to use it"; exit 1; }
+}
+# imm <addr> <rpc> <getter> <expected>: a constructor value, read back (the code check masks immutables)
+imm() { [ "$(lc "$(read_ call "$1" "$3" --rpc-url "$2" | awk '{print $1}')")" = "$(lc "$4")" ] || { echo "$1 $3 is not $4"; exit 1; }; }
+
 # create <label> <var> <rpc> <nonce it must use, or -> forge-create-args...
 create() {
   local label=$1 var=$2 rpc=$3 want=$4; shift 4
@@ -114,6 +123,7 @@ create() {
 
 case "${1:-status}" in
 deploy)
+  forge build >/dev/null || { echo "build failed"; exit 1; }
   # ---- adopt deploys of an earlier run that landed but were not recorded ----
   for v in PM MT EX CP PG FA; do
     pv="PEND_$v"
@@ -128,6 +138,7 @@ deploy)
 
   # ---- 0. money, only for what is still to be sent ----
   ge "$HUB_VALUE_MAX" "${HUB_VALUE%ether}" || { echo "HUB_VALUE $HUB_VALUE is above the cap of $HUB_VALUE_MAX REACT"; exit 1; }
+  ge "${HUB_VALUE%ether}" "$HUB_LEAST" || { echo "HUB_VALUE $HUB_VALUE is below the $HUB_LEAST REACT the hub must hold"; exit 1; }
   if [ -z "${PM:-}" ] || [ -z "${MT:-}" ] || [ -z "${EX:-}" ] || [ -z "${CP:-}" ] || [ -z "${PG:-}" ] || [ -z "${FA:-}" ]; then
     B=$(read_ balance "$SIGNER" --ether --rpc-url "$BASE_RPC")
     ge "$B" "$BASE_NEED" || { echo "Base: $B ETH on the deploy wallet, need $BASE_NEED"; exit 1; }
@@ -151,6 +162,15 @@ deploy)
   [ -z "${PG:-}" ] && create "PositionGuard implementation (Base)" PG "$BASE_RPC" - src/PositionGuard.sol:PositionGuard \
     --libraries "$LINK" \
     --constructor-args $NPM $AERO $PROXY 0x0000000000000000000000000000000000000000 $SUGAR "$MT" "$EX" "$CP"
+  verify GuardMeter.sol/GuardMeter.json "$MT" "$BASE_RPC" "$PM"
+  verify GuardExt.sol/GuardExt.json "$EX" "$BASE_RPC" "$PM"
+  verify GuardCompound.sol/GuardCompound.json "$CP" "$BASE_RPC" "$PM"
+  verify PositionGuard.sol/PositionGuard.json "$PG" "$BASE_RPC" "$PM"
+  imm "$MT" "$BASE_RPC" 'npm()(address)' $NPM; imm "$MT" "$BASE_RPC" 'aero()(address)' $AERO; imm "$MT" "$BASE_RPC" 'sugar()(address)' $SUGAR
+  for m in "$EX" "$CP" "$PG"; do
+    imm "$m" "$BASE_RPC" 'npm()(address)' $NPM; imm "$m" "$BASE_RPC" 'aero()(address)' $AERO
+    imm "$m" "$BASE_RPC" 'sugar()(address)' $SUGAR; imm "$m" "$BASE_RPC" 'meter()(address)' "$MT"
+  done
   [ "$(lc "$(read_ call "$PG" 'ext()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$EX")" ] || { echo "guard.ext mismatch"; exit 1; }
   [ "$(lc "$(read_ call "$PG" 'ext2()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$CP")" ] || { echo "guard.ext2 mismatch"; exit 1; }
   [ "$(lc "$(read_ call "$PG" 'meter()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$MT")" ] || { echo "guard.meter mismatch"; exit 1; }
@@ -170,8 +190,20 @@ deploy)
   fi
 
   # ---- 3. factory on Base ----
-  [ -z "${FA:-}" ] && create "GuardFactory (Base)" FA "$BASE_RPC" - src/v2/GuardFactory.sol:GuardFactory \
+  if [ -z "${FA:-}" ]; then
+    FA_NONCE=$(quiet "$BASE_RPC")
+    FA_PRED=$(read_ compute-address "$SIGNER" --nonce "$FA_NONCE" | awk '{print $NF}')
+    # dry run of the hub's constructor with that factory: a constructor that would revert stops us here, before
+    # the factory is committed to the hub's nonce (the factory would otherwise point at a hub that never exists)
+    HUB_CODE=$(python -I -c "import json,sys; print(json.load(open(sys.argv[1]))['bytecode']['object'])" out/TimerHub.sol/TimerHub.json)
+    HUB_ARGS=$(read_ abi-encode 'c(uint256,address,uint256,uint256,address)' 8453 "$FA_PRED" "$(cast to-wei ${REG_FEE%ether})" "$(cast to-wei ${MIN_START%ether})" $REACT_BRIDGE)
+    cast estimate --from "$SIGNER" --value "$HUB_VALUE" --rpc-url "$REACT_RPC" --create "${HUB_CODE}${HUB_ARGS#0x}" >/dev/null 2>&1 \
+      || { echo "the hub's constructor would fail on Reactive now: not deploying the factory"; exit 1; }
+    echo "hub constructor dry run on Reactive: ok (factory $FA_PRED)"
+  fi
+  [ -z "${FA:-}" ] && create "GuardFactory (Base)" FA "$BASE_RPC" "$FA_NONCE" src/v2/GuardFactory.sol:GuardFactory \
     --constructor-args "($PG,$HUB_PRED,$CODEHASH,$WREACT,$BASE_BRIDGE,$KYBER,$(cast to-wei ${MIN_CHECK_RESERVE%ether}),$(cast to-wei ${MIN_REACT%ether}))"
+  verify GuardFactory.sol/GuardFactory.json "$FA" "$BASE_RPC"
   [ "$(lc "$(read_ call "$FA" 'HUB()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$HUB_PRED")" ] || { echo "factory.HUB mismatch"; exit 1; }
 
   # ---- 4. hub on Reactive, at exactly the predicted nonce ----
@@ -186,6 +218,15 @@ deploy)
   fi
 
   # ---- 5. both sides agree ----
+  verify TimerHub.sol/TimerHub.json "$HUB" "$REACT_RPC"
+  verify GuardTimer.sol/GuardTimer.json "$TIMER_IMPL" "$REACT_RPC"
+  imm "$HUB" "$REACT_RPC" 'originChainId()(uint256)' 8453
+  imm "$TIMER_IMPL" "$REACT_RPC" 'originChainId()(uint256)' 8453; imm "$TIMER_IMPL" "$REACT_RPC" 'hub()(address)' "$HUB"
+  imm "$TIMER_IMPL" "$REACT_RPC" 'regFee()(uint256)' "$(cast to-wei ${REG_FEE%ether})"
+  imm "$TIMER_IMPL" "$REACT_RPC" 'minStart()(uint256)' "$(cast to-wei ${MIN_START%ether})"
+  imm "$TIMER_IMPL" "$REACT_RPC" 'bridge()(address)' $REACT_BRIDGE
+  imm "$FA" "$BASE_RPC" 'MIN_CHECK_RESERVE()(uint256)' "$(cast to-wei ${MIN_CHECK_RESERVE%ether})"
+  imm "$FA" "$BASE_RPC" 'MIN_REACT()(uint256)' "$(cast to-wei ${MIN_REACT%ether})"
   [ "$(lc "$HUB")" = "$(lc "$HUB_PRED")" ] || { echo "hub landed at $HUB, factory expects $HUB_PRED"; exit 1; }
   [ "$(lc "$(read_ call "$HUB" 'implementation()(address)' --rpc-url "$REACT_RPC")")" = "$(lc "$TIMER_IMPL")" ] || { echo "timer implementation mismatch"; exit 1; }
   H1=$(read_ call "$HUB" 'timerCodeHash()(bytes32)' --rpc-url "$REACT_RPC")
