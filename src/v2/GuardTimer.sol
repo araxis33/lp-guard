@@ -213,10 +213,11 @@ contract GuardTimer is AbstractReactive {
         retired = true;
         running = false;
         emit Retired();
-        _cleanup();
+        // the return home first, with its gas set aside; cleanup takes what is left and is retried if it falls short
         if (gasleft() > POKE_GAS + 20_000) {
             try this.sendHomeKeeping{gas: POKE_GAS}(keep) {} catch {}
         }
+        _cleanup();
     }
 
     /// @dev Called by the timer on itself from `_retire`: the return home, with its own gas.
