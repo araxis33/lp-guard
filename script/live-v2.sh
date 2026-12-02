@@ -98,7 +98,7 @@ check_pm() {
 verify() {
   local c
   c=$(cast code "$2" --rpc-url "$3" 2>/dev/null) || { echo "read failed: code at $2" >&2; exit 1; }
-  python -I script/verify_code.py "out/$1" "$c" ${4:-} || { echo "code at $2 is not our $1: refusing to use it"; exit 1; }
+  printf %s "$c" | python -I script/verify_code.py "out/$1" - ${4:-} || { echo "code at $2 is not our $1: refusing to use it"; exit 1; }
 }
 # imm <addr> <rpc> <getter> <expected>: a constructor value, read back (the code check masks immutables)
 imm() { [ "$(lc "$(read_ call "$1" "$3" --rpc-url "$2" | awk '{print $1}')")" = "$(lc "$4")" ] || { echo "$1 $3 is not $4"; exit 1; }; }

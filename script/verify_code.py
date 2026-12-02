@@ -1,6 +1,6 @@
 """Does the runtime code at an address match our compiled artifact?
 
-usage: verify_code.py <artifact.json> <onchain-code-hex> [library-address]
+usage: verify_code.py <artifact.json> <onchain-code-hex, or - to read it from stdin> [library-address]
 Compares byte for byte, except the immutable slots (filled by the constructor; their values are checked
 separately through getters) and library link slots (replaced with the given library address).
 Exit 0 on a match, 1 otherwise.
@@ -9,7 +9,7 @@ import json
 import sys
 
 art = json.load(open(sys.argv[1], encoding='utf-8'))['deployedBytecode']
-got = sys.argv[2].lower().removeprefix('0x')
+got = (sys.stdin.read() if sys.argv[2] == '-' else sys.argv[2]).strip().lower().removeprefix('0x')
 lib = sys.argv[3].lower().removeprefix('0x') if len(sys.argv) > 3 else None
 
 want = art['object'].lower().removeprefix('0x')
@@ -27,6 +27,11 @@ if len(want) != len(got):
     sys.exit(1)
 
 w, g = bytearray.fromhex(want), bytearray.fromhex(got)
+# the trailing CBOR metadata (source hash, compiler version) is not code: its length sits in the last two bytes
+for b in (w, g):
+    n = int.from_bytes(b[-2:], 'big') + 2
+    if n < len(b):
+        b[-n:] = bytes(n)
 for refs in (art.get('immutableReferences') or {}).values():
     for r in refs:
         w[r['start']:r['start'] + r['length']] = bytes(r['length'])
