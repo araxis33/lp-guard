@@ -47,21 +47,28 @@ REACT_GAS=1               # REACT for the hub's deploy gas on top of the seed
 
 touch "$STATE"; . "./$STATE"
 save() { echo "$1=$2" >> "$STATE"; }
-read_() { local v; v=$(cast "$@") || { echo "read failed: cast $*" >&2; exit 1; }; echo "$v"; }
+# a failed read stops the script; only the subcommand is named (never the arguments: no key can reach a log)
+read_() { local v; v=$(cast "$@" 2>/dev/null) || { echo "read failed: cast $1" >&2; exit 1; }
+  [ -n "$v" ] || { echo "read failed: cast $1 returned nothing" >&2; exit 1; }; echo "$v"; }
 lc() { echo "$1" | tr 'A-F' 'a-f'; }
 ge() { python -I -c "import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)" "$1" "$2"; }
-has_code() { [ "$(read_ code "$1" --rpc-url "$2")" != "0x" ]; }
+has_code() { # explicit: an RPC failure stops the script instead of reading as "deployed"
+  local c
+  c=$(cast code "$1" --rpc-url "$2" 2>/dev/null) || { echo "read failed: code at $1" >&2; exit 1; }
+  [ -n "$c" ] || { echo "read failed: empty code reply for $1" >&2; exit 1; }
+  [ "$c" != "0x" ]
+}
 
 BASE_ID=$(read_ chain-id --rpc-url "$BASE_RPC"); REACT_ID=$(read_ chain-id --rpc-url "$REACT_RPC")
 [ "$BASE_ID" = 8453 ] && [ "$REACT_ID" = 1597 ] || { echo "expected Base 8453 and Reactive 1597, got $BASE_ID / $REACT_ID"; exit 1; }
 
 # the key that signs is the wallet every address is predicted from
-SIGNER=$(read_ wallet address --private-key "$LIVE_PRIVATE_KEY")
+SIGNER=$(cast wallet address --private-key "$LIVE_PRIVATE_KEY" 2>/dev/null) || { echo "cannot derive the signer from LIVE_PRIVATE_KEY"; exit 1; }
 [ "$(lc "$SIGNER")" = "$(lc "$LIVE_ADDRESS")" ] || { echo "LIVE_PRIVATE_KEY signs for $SIGNER, not LIVE_ADDRESS $LIVE_ADDRESS"; exit 1; }
 
 # the state file belongs to one signer, these chains, this committed source tree and these constants
-[ -z "$(git status --porcelain src)" ] || { echo "src/ has uncommitted changes: commit them first"; exit 1; }
-CFG=$(read_ keccak "cfg|$(lc "$SIGNER")|$BASE_ID|$REACT_ID|$(git rev-parse HEAD:src)|$PROXY|$NPM|$AERO|$SUGAR|$WREACT|$BASE_BRIDGE|$REACT_BRIDGE|$KYBER|$REG_FEE|$MIN_START|$MIN_REACT|$MIN_CHECK_RESERVE|$HUB_VALUE")
+[ -z "$(git status --porcelain src lib foundry.toml remappings.txt)" ] || { echo "src/, lib/ or the build settings have uncommitted changes: commit them first"; exit 1; }
+CFG=$(read_ keccak "cfg|$(lc "$SIGNER")|$BASE_ID|$REACT_ID|$(git rev-parse HEAD:src)|$(git rev-parse HEAD:lib)|$(git hash-object foundry.toml remappings.txt | tr '\n' ,)|$(forge --version 2>/dev/null | head -1)|$PROXY|$NPM|$AERO|$SUGAR|$WREACT|$BASE_BRIDGE|$REACT_BRIDGE|$KYBER|$REG_FEE|$MIN_START|$MIN_REACT|$MIN_CHECK_RESERVE|$HUB_VALUE")
 if [ -z "${CFG_SAVED:-}" ]; then save CFG_SAVED "$CFG"; CFG_SAVED=$CFG
 elif [ "$CFG_SAVED" != "$CFG" ]; then echo "$STATE was made with another signer/chains/source/constants: refusing to reuse it"; exit 1; fi
 
@@ -107,9 +114,21 @@ create() {
 
 case "${1:-status}" in
 deploy)
-  # ---- 0. money, before anything is sent ----
+  # ---- adopt deploys of an earlier run that landed but were not recorded ----
+  for v in PM MT EX CP PG FA; do
+    pv="PEND_$v"
+    if [ -z "${!v:-}" ] && [ -n "${!pv:-}" ] && has_code "${!pv}" "$BASE_RPC"; then
+      save "$v" "${!pv}"; eval "$v=${!pv}"; echo "$v: ${!pv} (landed in an earlier run, adopted)"
+    fi
+  done
+  if [ -z "${HUB:-}" ] && [ -n "${HUB_NONCE:-}" ]; then
+    HP=$(read_ compute-address "$SIGNER" --nonce "$HUB_NONCE" | awk '{print $NF}')
+    if has_code "$HP" "$REACT_RPC"; then save HUB "$HP"; HUB=$HP; echo "TimerHub (Reactive): $HP (landed in an earlier run, adopted)"; fi
+  fi
+
+  # ---- 0. money, only for what is still to be sent ----
   ge "$HUB_VALUE_MAX" "${HUB_VALUE%ether}" || { echo "HUB_VALUE $HUB_VALUE is above the cap of $HUB_VALUE_MAX REACT"; exit 1; }
-  if [ -z "${FA:-}" ]; then
+  if [ -z "${PM:-}" ] || [ -z "${MT:-}" ] || [ -z "${EX:-}" ] || [ -z "${CP:-}" ] || [ -z "${PG:-}" ] || [ -z "${FA:-}" ]; then
     B=$(read_ balance "$SIGNER" --ether --rpc-url "$BASE_RPC")
     ge "$B" "$BASE_NEED" || { echo "Base: $B ETH on the deploy wallet, need $BASE_NEED"; exit 1; }
   fi
@@ -169,9 +188,13 @@ deploy)
   # ---- 5. both sides agree ----
   [ "$(lc "$HUB")" = "$(lc "$HUB_PRED")" ] || { echo "hub landed at $HUB, factory expects $HUB_PRED"; exit 1; }
   [ "$(lc "$(read_ call "$HUB" 'implementation()(address)' --rpc-url "$REACT_RPC")")" = "$(lc "$TIMER_IMPL")" ] || { echo "timer implementation mismatch"; exit 1; }
-  [ "$(read_ call "$HUB" 'timerCodeHash()(bytes32)' --rpc-url "$REACT_RPC")" = "$(read_ call "$FA" 'TIMER_CODEHASH()(bytes32)' --rpc-url "$BASE_RPC")" ] || { echo "code hash mismatch"; exit 1; }
+  H1=$(read_ call "$HUB" 'timerCodeHash()(bytes32)' --rpc-url "$REACT_RPC")
+  H2=$(read_ call "$FA" 'TIMER_CODEHASH()(bytes32)' --rpc-url "$BASE_RPC")
+  [ "$H1" = "$H2" ] && [ "$H1" = "$CODEHASH" ] || { echo "code hash mismatch"; exit 1; }
   SAMPLE=0x000000000000000000000000000000000000dEaD
-  [ "$(lc "$(read_ call "$HUB" 'timerAddress(address)(address)' $SAMPLE --rpc-url "$REACT_RPC")")" = "$(lc "$(read_ call "$FA" 'timerAddress(address)(address)' $SAMPLE --rpc-url "$BASE_RPC")")" ] || { echo "timer address mismatch"; exit 1; }
+  T1=$(read_ call "$HUB" 'timerAddress(address)(address)' $SAMPLE --rpc-url "$REACT_RPC")
+  T2=$(read_ call "$FA" 'timerAddress(address)(address)' $SAMPLE --rpc-url "$BASE_RPC")
+  [ "$(lc "$T1")" = "$(lc "$T2")" ] || { echo "timer address mismatch"; exit 1; }
   [ "$(lc "$(read_ call "$HUB" 'factory()(address)' --rpc-url "$REACT_RPC")")" = "$(lc "$FA")" ] || { echo "hub.factory mismatch"; exit 1; }
 
   # ---- 6. the hub can pay for the first clock; the factory holds what it should ----
