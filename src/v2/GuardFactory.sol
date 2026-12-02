@@ -6,8 +6,7 @@ import {GuardCore} from "../GuardCore.sol";
 /// @dev The REACT ERC20 on Base (only what the factory uses).
 interface IERC20 {
     function balanceOf(address) external view returns (uint256);
-    function approve(address, uint256) external returns (bool);
-    function allowance(address, address) external view returns (uint256);
+    function transfer(address, uint256) external returns (bool);
 }
 
 /// @dev Reactive Bridge on Base (REACT ERC20 -> native REACT on Reactive Network).
@@ -20,6 +19,9 @@ interface IGuardV2 {
     function initialize(address user, address timer) external;
     function open(GuardCore.OpenParams calldata p) external payable returns (uint256 tokenId);
     function deposit(uint256 tokenId, bool stake, uint32 graceSeconds) external payable;
+    function sendToClock(uint256 amount) external payable;
+    function coverDebt() external;
+    function retired() external view returns (bool);
 }
 
 /// @title GuardFactory
@@ -28,7 +30,8 @@ interface IGuardV2 {
 ///         for the guard's Base callbacks to the guard itself, has the guard open the position (or take in an
 ///         existing NFT) for the caller, buys REACT for the guard's own clock (KyberSwap) and bridges it straight
 ///         to the clock's address on Reactive Network. The TimerHub on Reactive deploys that clock when it hears
-///         `GuardCreated`.
+///         `GuardCreated`. The guard itself is the bridge's sender, so a delivery that fails on Reactive brings the
+///         REACT back to that guard (its owner resends it or takes it), never to this factory.
 ///
 ///         Every guard pays only for itself: its own ETH on Base, its own REACT on Reactive. The caller approves
 ///         coins or the NFT to the guard's predicted address (`nextGuard`), never to this factory.
@@ -42,14 +45,22 @@ contract GuardFactory {
     IReactBridge public immutable BRIDGE;
     address public immutable ROUTER; // KyberSwap router; the only address the factory calls with page data
     uint256 public immutable MIN_CHECK_RESERVE; // least ETH a new guard brings for its Base callbacks
-    uint256 public immutable MIN_REACT; // least REACT a new guard's clock gets (its start + the hub's fee)
+    /// @notice Least REACT a new guard's clock gets. Set at deployment to at least the timer's minStart + regFee +
+    ///         the Reactive-side bridge fee on that amount, so what arrives starts the clock; if it ever does not (the
+    ///         bridge fee went up), the REACT waits on the clock and a top-up (`fundChecks`) starts it.
+    uint256 public immutable MIN_REACT;
 
     /// @notice How many guards each address has made (the next one's salt).
     mapping(address user => uint256) public guardCount;
     /// @notice The owner of each guard this factory made.
     mapping(address guard => address) public ownerOf;
+    /// @notice The check period each guard was made with (repeated by `announce`).
+    mapping(address guard => uint32) public everyOf;
+    /// @notice When `announce` last repeated a guard's GuardCreated.
+    mapping(address guard => uint64) public announcedAt;
+    /// @notice Least time between two announcements of the same guard (each one is a reaction the hub pays for).
+    uint64 public constant ANNOUNCE_GAP = 1 hours;
 
-    uint256 private nonce;
     uint256 private locked = 1;
     /// @dev ETH that was in the factory before this call (never the caller's); only the rest is refunded.
     uint256 private held;
@@ -65,6 +76,9 @@ contract GuardFactory {
     error BadConfig();
     error BadPeriod();
     error NotGuard();
+    error NotOwner();
+    error TooSoon();
+    error IsRetired();
 
     modifier nonReentrant() {
         if (locked != 1) revert Reentrancy();
@@ -150,7 +164,7 @@ contract GuardFactory {
         address timer;
         (guard, timer) = _make(f);
         tokenId = IGuardV2(guard).open(p);
-        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, timer);
+        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard);
     }
 
     /// @notice Door 2: protect a position the caller already has (an Aero Slipstream NFT approved to the guard).
@@ -164,16 +178,35 @@ contract GuardFactory {
         address timer;
         (guard, timer) = _make(f);
         IGuardV2(guard).deposit(tokenId, stake, graceSeconds);
-        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, timer);
+        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard);
     }
 
-    /// @notice Anyone may add ETH for a guard's Base callbacks and REACT for its clock.
+    /// @notice Anyone may add ETH for a guard's Base callbacks and REACT for its clock. A retired guard takes
+    ///         nothing more. ETH first settles what the guard owes the callback proxy, so its checks resume.
     function fundChecks(address guard, Funding calldata f) external payable nonReentrant refundsSurplus {
         if (ownerOf[guard] == address(0)) revert NotGuard();
+        if (IGuardV2(guard).retired()) revert IsRetired();
         if (msg.value < f.checkEth + f.swapEth) revert TooLittleEth();
-        if (f.checkEth != 0) _send(guard, f.checkEth);
-        uint256 bridged = f.swapEth == 0 ? 0 : _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, timerAddress(guard));
+        if (f.checkEth != 0) {
+            _send(guard, f.checkEth);
+            // still short of the debt: the ETH stays on the guard and the next top-up settles it
+            try IGuardV2(guard).coverDebt() {} catch {}
+        }
+        uint256 bridged = f.swapEth == 0 ? 0 : _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard);
         emit ChecksFunded(guard, msg.sender, bridged, f.checkEth);
+    }
+
+    /// @notice The owner repeats their guard's GuardCreated, so the hub on Reactive deploys its clock if it missed
+    ///         the first one (the hub was out of REACT, or the deployment failed). A clock already there is left as
+    ///         it is. At most once per ANNOUNCE_GAP.
+    function announce(address guard) external {
+        address owner = ownerOf[guard];
+        if (owner == address(0)) revert NotGuard();
+        if (msg.sender != owner) revert NotOwner();
+        if (IGuardV2(guard).retired()) revert IsRetired();
+        if (block.timestamp < announcedAt[guard] + ANNOUNCE_GAP) revert TooSoon();
+        announcedAt[guard] = uint64(block.timestamp);
+        emit GuardCreated(owner, guard, timerAddress(guard), everyOf[guard]);
     }
 
     // ---- internals ----
@@ -189,21 +222,23 @@ contract GuardFactory {
         if (guard == address(0)) revert BadConfig();
         timer = timerAddress(guard);
         ownerOf[guard] = msg.sender;
+        everyOf[guard] = f.checkEvery;
+        announcedAt[guard] = uint64(block.timestamp);
         IGuardV2(guard).initialize(msg.sender, timer);
         _send(guard, f.checkEth);
         emit GuardCreated(msg.sender, guard, timer, f.checkEvery);
     }
 
-    /// @dev REACT for one guard's clock: bought with `swapEth`, bridged to `timer` with `feeEth` as the bridge fee.
-    function _buyAndBridge(Funding calldata f, uint256 feeEth, address timer) internal returns (uint256 got) {
+    /// @dev REACT for one guard's clock: bought with `swapEth`, handed to the guard, which bridges it to its clock
+    ///      with `feeEth` as the bridge fee (the bridge returns any excess to the guard's reserve).
+    function _buyAndBridge(Funding calldata f, uint256 feeEth, address guard) internal returns (uint256 got) {
         uint256 before = REACT.balanceOf(address(this));
         (bool ok,) = ROUTER.call{value: f.swapEth}(f.swapData);
         if (!ok) revert SwapFailed();
         got = REACT.balanceOf(address(this)) - before;
         if (got < f.minReact || got < MIN_REACT) revert TooLittleReact(got);
-        if (!REACT.approve(address(BRIDGE), got)) revert TransferFailed();
-        BRIDGE.bridge{value: feeEth}(uint256(keccak256(abi.encode(msg.sender, block.number, ++nonce))), timer, got);
-        if (REACT.allowance(address(this), address(BRIDGE)) != 0) revert TransferFailed();
+        if (!REACT.transfer(guard, got)) revert TransferFailed();
+        IGuardV2(guard).sendToClock{value: feeEth}(got);
     }
 
     function _send(address to, uint256 amount) internal {
@@ -222,7 +257,7 @@ contract GuardFactory {
         return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), deployer, salt, codeHash)))));
     }
 
-    /// @dev Bridge and router refund excess ETH here; it goes back to the caller in the same call.
+    /// @dev The router refunds excess ETH here; it goes back to the caller in the same call.
     ///      ETH sent here outside a call stays here; nobody can take it.
     receive() external payable {}
 }

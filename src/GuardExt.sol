@@ -4,6 +4,11 @@ pragma solidity ^0.8.29;
 import {GuardCore} from "./GuardCore.sol";
 import {ICLPool, ICLGauge, IERC20, INonfungiblePositionManager} from "./interfaces/IAero.sol";
 
+/// @dev The guard's own getter of its second module (GuardExt hands on what it does not have).
+interface IExt2Of {
+    function ext2() external view returns (address);
+}
+
 /// @title GuardExt
 /// @notice The owner functions and views of PositionGuard. Only meant to run through the guard's
 ///         `fallback` (delegatecall), on the guard's storage and balances; called directly it works on its
@@ -17,6 +22,47 @@ contract GuardExt is GuardCore {
         GuardCore(npm_, aero_, callbackProxy_, reactive_, sugar_, meter_)
     {
         self = address(this);
+    }
+
+    // ---- owner functions (moved here from PositionGuard in v2: it no longer fits 24 KB) ----
+
+    /// @notice Hand a position to the guard. The caller must own it and have approved the guard.
+    ///         The review compares against what the position holds at this moment.
+    /// @param stake true to stake it in the pool's gauge (earns AERO), false to hold it unstaked (earns fees).
+    /// @param graceSeconds how long the price must stay outside the position's range before it is
+    ///        closed automatically. Zero turns the automatic close off.
+    /// @dev Any ETH sent along stays in the guard and pays for the Reactive callback.
+    function deposit(uint256 tokenId, bool stake, uint32 graceSeconds) external payable lock {
+        if (_parked[tokenId].owner != address(0)) revert IsParked();
+        address who = _caller();
+        npm.transferFrom(who, address(this), tokenId);
+        // fees the NFT earned before go to the owner, not stuck here when the gauge collects them (Codex 28.11)
+        npm.collect(
+            INonfungiblePositionManager.CollectParams({
+                tokenId: tokenId, recipient: who, amount0Max: type(uint128).max, amount1Max: type(uint128).max
+            })
+        );
+        // a compounding setting left from an earlier stay of this NFT does not come back with it
+        delete _compound[tokenId];
+        (uint160 sqrtP,,,,,) = ICLPool(_poolOf(tokenId)).slot0();
+        (uint256 a0, uint256 a1) = sugar.principal(address(npm), tokenId, sqrtP);
+        _record(tokenId, 0, a0, a1);
+        _guard(tokenId, who, stake, graceSeconds);
+    }
+
+    /// @notice Everything GuardExt does not have runs in the guard's second module (`ext2`), on the guard's state.
+    fallback() external payable {
+        if (address(this) == self) revert NotGuarded();
+        address e = IExt2Of(address(this)).ext2();
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, 0, calldatasize())
+            let ok := delegatecall(gas(), e, ptr, calldatasize(), 0, 0)
+            returndatacopy(ptr, 0, returndatasize())
+            switch ok
+            case 0 { revert(ptr, returndatasize()) }
+            default { return(ptr, returndatasize()) }
+        }
     }
 
     /// @notice One step in: take the tokens (either amount may be zero), pick the pool of the pair that
@@ -72,6 +118,52 @@ contract GuardExt is GuardCore {
         _move(tokenId, _guarded[tokenId], target, half, alternates[tokenId]);
     }
 
+    /// @dev Called by the guard on itself: puts a parked plan's coins into `pool` as a new position with
+    ///      the plan's settings (compounding included). What the range does not take goes to the owner.
+    ///      v2: never while the price is past the owner's price-exit limits (that exit is for good).
+    function enterParked(uint256 id, address pool) external {
+        if (msg.sender != address(this)) revert NotOwner();
+        if (_pastLimits(pool)) revert Pushed();
+        Park memory k = _parked[id];
+        address[] memory all = alternates[id];
+        address via = _pricePool[id];
+        uint16 netExit = _netExitBps[id];
+        uint32 grace = _rangeWatch[id].grace;
+        address safe = _exitToken[id];
+        _unpark(id, k);
+        _forget(id);
+        // everything on the guard except this plan's coins
+        uint256 b0 = IERC20(k.token0).balanceOf(address(this)) - k.bal0;
+        uint256 b1 = IERC20(k.token1).balanceOf(address(this)) - k.bal1;
+        uint256 newId = _enter(k.owner, pool, k.half, k.token0, k.token1, b0, b1, 0, 0, k.stake, k.maxLossBps, grace);
+        _settle(newId, all, pool, via, true, netExit);
+        _exitToken[newId] = safe;
+        _carryCompound(id, newId, k.owner);
+        _sendNew(k.token0, k.owner, b0);
+        _sendNew(k.token1, k.owner, b1);
+        emit Reentered(id, newId, pool);
+    }
+
+    /// @dev The owner's compounding setting follows the position to its new NFT (move, going back in).
+    function _carryCompound(uint256 from, uint256 to, address owner) internal {
+        Compound memory c = _compound[from];
+        delete _compound[from];
+        if (c.min > 0 && c.owner == owner) {
+            _compound[to] = c;
+            _compoundAt[to] = uint64(block.timestamp);
+            emit CompoundSet(to, c.min);
+        }
+    }
+
+    /// @dev True when the owner's price exit is on and the pool's average or current price is past a limit.
+    function _pastLimits(address pool) internal view returns (bool) {
+        PriceExit memory x = _px;
+        if (!x.on) return false;
+        int24 avg = _twapTick(pool);
+        (, int24 spot,,,,) = ICLPool(pool).slot0();
+        return avg <= x.below || avg >= x.above || spot <= x.below || spot >= x.above;
+    }
+
     /// @dev Closes the position into the guard and opens one of the same width around the price in
     ///      `target`, staked and guarded with the same settings. The old pool becomes an alternate.
     ///      AERO earned and whatever the new range does not take go straight to the owner.
@@ -98,6 +190,7 @@ contract GuardExt is GuardCore {
             if (alts[i] == target) alts[i] = g.pool;
         }
         alternates[newId] = alts;
+        _carryCompound(tokenId, newId, g.owner);
         _sendNew(t0, g.owner, b0);
         _sendNew(t1, g.owner, b1);
         if (address(aero) != t0 && address(aero) != t1) _sendNew(address(aero), g.owner, bA);

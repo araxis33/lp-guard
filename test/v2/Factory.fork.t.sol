@@ -24,6 +24,17 @@ interface IGuardV2T is IGuard {
     function setPriceExit(int24 below, int24 above, bool on) external;
     function priceExit() external view returns (int24, int24, bool, uint64);
     function withdrawReserve(uint256 amount) external;
+    function freeReserve() external view returns (uint256);
+    function sendToClock(uint256 amount) external payable;
+    function takeReact() external;
+}
+
+interface IAllow {
+    function allowance(address, address) external view returns (uint256);
+}
+
+interface ICLGaugeV {
+    function voter() external view returns (address);
 }
 
 /// Stands in for KyberSwap: takes ETH, hands out REACT it holds.
@@ -45,6 +56,7 @@ contract MockBridge is IReactBridge {
     uint256 public constant FEE = 0.00001 ether;
     address public lastRecipient;
     uint256 public lastAmount;
+    address public lastSender;
 
     constructor(IERC20 r) {
         react = r;
@@ -55,6 +67,7 @@ contract MockBridge is IReactBridge {
         react.transferFrom(msg.sender, address(this), amount);
         lastRecipient = recipient;
         lastAmount = amount;
+        lastSender = msg.sender;
         (bool ok,) = msg.sender.call{value: msg.value - FEE}("");
         require(ok, "refund");
     }
@@ -99,6 +112,7 @@ contract FactoryForkTest is Test {
     address user = makeAddr("user");
     address stranger = makeAddr("stranger");
     uint256 clock;
+    uint32 grace = 3 hours; // the out-of-range close of the positions the tests open
 
     uint256 constant CHECK_ETH = 0.0005 ether;
     uint256 constant SWAP_ETH = 0.0001 ether;
@@ -149,7 +163,7 @@ contract FactoryForkTest is Test {
         });
     }
 
-    function _params(uint256 weth, uint256 usdc) internal pure returns (GuardCore.OpenParams memory p) {
+    function _params(uint256 weth, uint256 usdc) internal view returns (GuardCore.OpenParams memory p) {
         address[] memory alts = new address[](1);
         alts[0] = CL100;
         p = GuardCore.OpenParams({
@@ -160,7 +174,7 @@ contract FactoryForkTest is Test {
             amount0Min: 0,
             amount1Min: 0,
             stake: true,
-            graceSeconds: 3 hours,
+            graceSeconds: grace,
             maxLossBps: 0,
             alternates: alts,
             pricePool: AERO_USDC,
@@ -213,15 +227,18 @@ contract FactoryForkTest is Test {
         // the clock's address on Reactive agrees on both sides
         assertEq(g.timer(), hub.timerAddress(address(g)));
         assertEq(g.timer(), factory.timerAddress(address(g)));
-        // its own ETH for its own callbacks; its own REACT bridged straight to its own clock
-        assertEq(address(g).balance, CHECK_ETH);
+        // its own ETH for its own callbacks; its own REACT bridged straight to its own clock, BY the guard (so a
+        // failed delivery comes back to this guard, never to the factory)
         assertEq(bridge.lastRecipient(), g.timer());
         assertEq(bridge.lastAmount(), REACT_OUT);
-        // the caller paid check ETH + swap ETH + the bridge fee, the rest came back; the factory holds nothing
-        assertEq(user.balance, ethBefore - CHECK_ETH - SWAP_ETH - bridge.FEE());
+        assertEq(bridge.lastSender(), address(g));
+        // the caller paid check ETH + swap ETH + the fee ETH; the bridge's excess stayed in the guard's reserve
+        assertEq(user.balance, ethBefore - CHECK_ETH - SWAP_ETH - 0.0001 ether);
+        assertEq(address(g).balance, CHECK_ETH + 0.0001 ether - bridge.FEE());
         assertEq(address(factory).balance, 0);
         assertEq(IERC20(REACT).balanceOf(address(factory)), 0);
-        assertEq(IReact(WETH).allowance(user, address(g)), 0, "no allowance left over");
+        assertEq(IERC20(REACT).balanceOf(address(g)), 0);
+        assertEq(IAllow(WETH).allowance(user, address(g)), 0, "no allowance left over");
         // GuardCreated carries what the hub needs
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bool seen;
@@ -334,11 +351,25 @@ contract FactoryForkTest is Test {
 
     function test_reserve_comesBackToTheOwner() public {
         (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        uint256 all = address(g).balance;
         uint256 before = user.balance;
         vm.prank(user);
         g.withdrawReserve(CHECK_ETH);
         assertEq(user.balance, before + CHECK_ETH);
-        assertEq(address(g).balance, 0);
+        assertEq(address(g).balance, all - CHECK_ETH);
+    }
+
+    /// Codex #9: what the proxy is owed is settled first, and asking for everything pays out what is free.
+    function test_reserve_withDebt_freeReserveAndWithdrawAll() public {
+        (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        uint256 all = address(g).balance;
+        vm.mockCall(proxy, abi.encodeWithSignature("debt(address)", address(g)), abi.encode(uint256(0.0001 ether)));
+        assertEq(g.freeReserve(), all - 0.0001 ether);
+        uint256 before = user.balance;
+        vm.prank(user);
+        g.withdrawReserve(type(uint256).max);
+        assertEq(user.balance, before + all - 0.0001 ether);
+        assertEq(proxy.balance, 0.0001 ether, "the debt went to the proxy");
     }
 
     function test_retired_onWithdraw_andNothingCanComeInAgain() public {
@@ -374,13 +405,187 @@ contract FactoryForkTest is Test {
         (,,, uint64 seenAt) = g.priceExit();
         assertGt(seenAt, 0);
         uint256 usdcBefore = IERC20(USDC).balanceOf(user);
+        uint256 wethBefore = IERC20(WETH).balanceOf(user);
         _skip(31 minutes);
+        vm.recordLogs();
         uint256 g0 = gasleft();
         _check(g);
         console2.log("gas of the check that closes at the price limit:", g0 - gasleft());
         (owner,,,,,,) = g.guarded(id);
         assertEq(owner, address(0), "closed at the second check");
-        assertGt(IERC20(USDC).balanceOf(user), usdcBefore, "paid out in the exit token");
+        // Codex #10: the conversion really happened: no WETH reached the owner, the USDC paid matches PaidOut
+        assertEq(IERC20(WETH).balanceOf(user), wethBefore, "no WETH left unconverted");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool paid;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].emitter != address(g)) continue;
+            assertTrue(logs[i].topics[0] != keccak256("ExitSwapFailed(uint256)"), "the exit swap went through");
+            if (logs[i].topics[0] == keccak256("PaidOut(uint256,address,uint256,uint256)")) {
+                (uint256 a0, uint256 a1) = abi.decode(logs[i].data, (uint256, uint256));
+                assertEq(a0, 0);
+                assertEq(a1, IERC20(USDC).balanceOf(user) - usdcBefore);
+                assertGt(a1, 0);
+                paid = true;
+            }
+        }
+        assertTrue(paid, "PaidOut reports the real payout");
         assertTrue(g.retired(), "and the clock is told to stop");
+    }
+
+    /// Codex #7: a sample taken while the price is pushed counts for nothing, and a stale sighting starts over.
+    function test_priceExit_pushedSampleIgnored_staleSightingStartsOver() public {
+        grace = 0; // only the price exit may close here (out of range for hours would close it too)
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        (, int24 now_,,,,) = ICLPool(CL50).slot0();
+        vm.prank(user);
+        g.setPriceExit(now_ - 300, now_ + 100_000, true);
+        Seller2 s = new Seller2();
+        deal(WETH, address(s), 3_000e18);
+        s.sell(CL50, WETH, true);
+        _skip(1 minutes); // spot is far below, the 30-minute average has not followed: pushed
+        _check(g);
+        (,,, uint64 seenAt) = g.priceExit();
+        assertEq(seenAt, 0, "a pushed price is not a sighting");
+        _skip(30 minutes);
+        _check(g);
+        (,,, seenAt) = g.priceExit();
+        assertGt(seenAt, 0, "first real sighting");
+        _skip(7 hours); // the next check came too late: the sighting is stale
+        _check(g);
+        (address owner,,,,,,) = g.guarded(id);
+        assertEq(owner, user, "a stale sighting does not close");
+        (,,, uint64 seen2) = g.priceExit();
+        assertGt(seen2, seenAt, "it starts over");
+        _skip(31 minutes);
+        _check(g);
+        (owner,,,,,,) = g.guarded(id);
+        assertEq(owner, address(0), "two fresh sightings close");
+    }
+
+    // ---- Codex #8: one position per guard; a manual close retires it ----
+
+    function test_onePositionPerGuard_directOpenRefused() public {
+        (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        deal(WETH, user, 0.1e18);
+        deal(USDC, user, 300e6);
+        vm.startPrank(user);
+        IERC20(WETH).approve(address(g), 0.1e18);
+        IERC20(USDC).approve(address(g), 300e6);
+        vm.expectRevert(GuardCore.Full.selector);
+        g.open(_params(0.1e18, 300e6));
+        vm.stopPrank();
+    }
+
+    function test_ownerReviewThatCloses_retiresTheGuard() public {
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        vm.prank(user);
+        g.setMaxLoss(id, 1); // 0.01%: any real price move puts it behind holding
+        Seller2 s = new Seller2();
+        deal(WETH, address(s), 3_000e18);
+        s.sell(CL50, WETH, true);
+        _skip(31 minutes);
+        vm.prank(user);
+        g.review{gas: 6_000_000}(id);
+        (address owner,,,,,,) = g.guarded(id);
+        assertEq(owner, address(0), "the review closed it");
+        assertTrue(g.retired(), "and retired the guard");
+    }
+
+    // ---- Codex #2: the guard keeps saying Retired; a retired guard takes no top-ups ----
+
+    function test_retiredGuard_repeatsRetiredOnEveryCallback_andRefusesFunding() public {
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        vm.prank(user);
+        g.withdraw(id);
+        vm.recordLogs();
+        _check(g); // a clock that missed the first Retired
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].topics[0], keccak256("Retired(address)"));
+        vm.deal(user, 1 ether);
+        vm.prank(user);
+        vm.expectRevert(GuardFactory.IsRetired.selector);
+        factory.fundChecks{value: 0.001 ether}(address(g), _funding(1 hours));
+    }
+
+    // ---- Codex #4/#5: REACT a failed delivery brings back; a missed clock announced again ----
+
+    function test_returnedReact_ownerResendsOrTakesIt() public {
+        (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        deal(REACT, address(g), 50 ether); // the bridge returned a failed delivery to its sender, the guard
+        vm.prank(stranger);
+        vm.expectRevert(GuardCore.NotOwner.selector);
+        g.sendToClock{value: 0}(50 ether);
+        vm.deal(user, 1 ether);
+        vm.prank(user);
+        g.sendToClock{value: 0.00002 ether}(20 ether);
+        assertEq(bridge.lastRecipient(), g.timer());
+        assertEq(bridge.lastAmount(), 20 ether);
+        vm.prank(user);
+        g.takeReact();
+        assertEq(IERC20(REACT).balanceOf(user), 30 ether);
+        assertEq(IERC20(REACT).balanceOf(address(g)), 0);
+    }
+
+    function test_announce_ownerOnly_onceAnHour_repeatsGuardCreated() public {
+        (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        vm.prank(stranger);
+        vm.expectRevert(GuardFactory.NotOwner.selector);
+        factory.announce(address(g));
+        vm.prank(user);
+        vm.expectRevert(GuardFactory.TooSoon.selector);
+        factory.announce(address(g));
+        _skip(1 hours);
+        vm.recordLogs();
+        vm.prank(user);
+        factory.announce(address(g));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(uint256(logs[0].topics[0]), hub.GUARD_CREATED());
+        assertEq(address(uint160(uint256(logs[0].topics[2]))), address(g));
+        assertEq(address(uint160(uint256(logs[0].topics[3]))), hub.timerAddress(address(g)));
+        assertEq(abi.decode(logs[0].data, (uint32)), 1 hours);
+    }
+
+    // ---- Codex #6: pools the checks can rely on ----
+
+    function test_thinPool_refused() public {
+        // a real open holds a small share of CL50 (logged); a pool whose liquidity in range is under
+        // MAX_POOL_SHARE times the position's is refused
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        (,,,,,,, uint128 posL,,,,) = INonfungiblePositionManager(NPM).positions(id);
+        console2.log("position / pool liquidity, 1e6 = all:", uint256(posL) * 1e6 / ICLPool(CL50).liquidity());
+        assertTrue(address(g) != address(0));
+        vm.mockCall(CL50, abi.encodeWithSignature("liquidity()"), abi.encode(uint128(posL) * 9));
+        (address next,) = factory.nextGuard(stranger);
+        deal(WETH, stranger, 0.1e18);
+        deal(USDC, stranger, 300e6);
+        vm.deal(stranger, 1 ether);
+        vm.startPrank(stranger);
+        IERC20(WETH).approve(next, 0.1e18);
+        IERC20(USDC).approve(next, 300e6);
+        GuardCore.OpenParams memory p = _params(0.1e18, 300e6);
+        delete p.alternates; // only CL50
+        vm.expectRevert(GuardCore.ThinPool.selector);
+        factory.openFor{value: CHECK_ETH + SWAP_ETH + 0.0001 ether}(p, _funding(1 hours));
+        vm.stopPrank();
+    }
+
+    function test_deadGauge_refused() public {
+        address gauge = ICLPool(CL50).gauge();
+        address voter = ICLGaugeV(gauge).voter();
+        vm.mockCall(voter, abi.encodeWithSignature("isActivated(address)", gauge), abi.encode(false));
+        (address next,) = factory.nextGuard(user);
+        deal(WETH, user, 0.1e18);
+        deal(USDC, user, 300e6);
+        vm.deal(user, 1 ether);
+        vm.startPrank(user);
+        IERC20(WETH).approve(next, 0.1e18);
+        IERC20(USDC).approve(next, 300e6);
+        GuardCore.OpenParams memory p = _params(0.1e18, 300e6);
+        delete p.alternates; // only CL50
+        vm.expectRevert(GuardCore.DeadGauge.selector);
+        factory.openFor{value: CHECK_ETH + SWAP_ETH + 0.0001 ether}(p, _funding(1 hours));
+        vm.stopPrank();
     }
 }

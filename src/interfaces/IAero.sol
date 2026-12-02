@@ -104,6 +104,8 @@ interface ICLPool {
     function token0() external view returns (address);
     function token1() external view returns (address);
     function tickSpacing() external view returns (int24);
+    /// Liquidity in range at the current price.
+    function liquidity() external view returns (uint128);
     /// AERO paid so far per unit of in-range staked liquidity, X128.
     function rewardGrowthGlobalX128() external view returns (uint256);
     /// The pool brings rewardGrowthGlobalX128 up to date only when it is touched (swaps, liquidity
@@ -174,4 +176,9 @@ interface ILeafVoter {
     /// Cumulative reward share the gauge would settle to if settled now; minus the gauge's
     /// lastCumulativeRewardShare it is the AERO accrued to the pool since its last settlement.
     function projectedCumulativeRewardShare(address gauge) external view returns (uint256);
+}
+
+/// Aero LeafVoter on Base (the gauge's `voter()`): a gauge gets emissions only once it is activated there.
+interface IVoter {
+    function isActivated(address gauge) external view returns (bool);
 }

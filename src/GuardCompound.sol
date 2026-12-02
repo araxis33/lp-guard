@@ -5,6 +5,18 @@ import {GuardCore} from "./GuardCore.sol";
 import {MulDiv} from "./lib/MulDiv.sol";
 import {ICLPool, ICLGauge, ICLGaugeFactory, IERC20, INonfungiblePositionManager} from "./interfaces/IAero.sol";
 
+/// @dev v2: what a guard reads from the GuardFactory that made it.
+interface IFactoryV2 {
+    function REACT() external view returns (address);
+    function BRIDGE() external view returns (address);
+}
+
+/// @dev Reactive Bridge on Base: REACT ERC20 in, native REACT to `recipient` on Reactive Network. Excess ETH and a
+///      message that could not be delivered both come back to the sender (this guard).
+interface IReactBridgeV2 {
+    function bridge(uint256 uniqueish, address recipient, uint256 amount) external payable;
+}
+
 /// @title GuardCompound
 /// @notice v1.3: puts a staked position's AERO back into the same position (same NFT, same range) instead
 ///         of paying it out. Runs only through PositionGuard's `fallback` (delegatecall), on the guard's
@@ -37,7 +49,7 @@ contract GuardCompound is GuardCore {
     /// @notice Turn compounding on (`minAero` = least AERO worth one compound) or off (0). Owner only, staked
     ///         positions only; a pair without AERO needs its price pool set first (the AERO is sold there).
     ///         Off again, the daily review pays AERO out as before. Moving the position or going back in
-    ///         makes a new NFT: compounding starts off there and must be turned on again.
+    ///         makes a new NFT: the setting follows it there (v2; it waits COMPOUND_GAP again).
     function setCompound(uint256 tokenId, uint96 minAero) external {
         if (address(this) == self) revert NotGuarded();
         Guarded storage g = _guarded[tokenId];
@@ -71,7 +83,7 @@ contract GuardCompound is GuardCore {
         if (address(this) == self) revert NotGuarded();
         if (msg.sender != user || user == address(0)) revert NotOwner();
         if (on && below >= above) revert BadLimit();
-        _px = PriceExit({below: below, above: above, on: on, seenAt: 0});
+        _px = PriceExit({below: below, above: above, on: on, seenAt: 0, seenAbove: false});
         emit PriceExitSet(below, above, on);
     }
 
@@ -82,11 +94,13 @@ contract GuardCompound is GuardCore {
 
     /// @notice The ETH this guard holds pays its own callbacks on Base. The owner takes any of it back at any
     ///         time, after what the callback proxy is owed is settled.
-    function withdrawReserve(uint256 amount) external {
+    function withdrawReserve(uint256 amount) external lock {
         if (address(this) == self) revert NotGuarded();
         if (msg.sender != user || user == address(0)) revert NotOwner();
         _coverDebt();
-        _pay(payable(msg.sender), amount);
+        uint256 bal = address(this).balance;
+        // asking for more than is left pays out what is left (see GuardExt.freeReserve)
+        _pay(payable(msg.sender), amount < bal ? amount : bal);
     }
 
     /// @notice The compounding setting of a position and when it last compounded (or was turned on).
@@ -326,28 +340,140 @@ contract GuardCompound is GuardCore {
         return _exitToken[id];
     }
 
-    // ---- v2: moved here from GuardExt (size), unchanged ----
+    // ---- owner settings and v2 REACT/reserve functions (moved here from GuardExt in v2: size) ----
 
-    /// @dev Called by the guard on itself: puts a parked plan's coins into `pool` as a new position with
-    ///      the plan's settings. What the range does not take goes to the owner.
-    function enterParked(uint256 id, address pool) external {
-        if (msg.sender != address(this)) revert NotOwner();
+    /// @notice Keep (true) or send out (false) the coins when the guard closes this position by itself.
+    function setReenter(uint256 tokenId, bool on) external {
+        Guarded storage g = _guarded[tokenId];
+        if (g.owner != msg.sender) revert NotOwner();
+        if (on && g.gauge == address(0)) revert BadLimit();
+        if (on && _pricePool[tokenId] == address(0)) {
+            (address t0, address t1) = _poolTokens(g.pool);
+            if (t0 != address(aero) && t1 != address(aero)) revert BadPricePool();
+        }
+        _reenterOn[tokenId] = on;
+    }
+
+    /// @notice Take parked coins back, at any moment. Needs nothing but the two transfers.
+    function takeParked(uint256 id) external lock {
         Park memory k = _parked[id];
-        address[] memory all = alternates[id];
-        address via = _pricePool[id];
-        uint16 netExit = _netExitBps[id];
-        uint32 grace = _rangeWatch[id].grace;
-        address safe = _exitToken[id];
+        if (k.owner != msg.sender) revert NotOwner();
         _unpark(id, k);
         _forget(id);
-        // everything on the guard except this plan's coins
-        uint256 b0 = IERC20(k.token0).balanceOf(address(this)) - k.bal0;
-        uint256 b1 = IERC20(k.token1).balanceOf(address(this)) - k.bal1;
-        uint256 newId = _enter(k.owner, pool, k.half, k.token0, k.token1, b0, b1, 0, 0, k.stake, k.maxLossBps, grace);
-        _settle(newId, all, pool, via, true, netExit);
-        _exitToken[newId] = safe;
-        _sendNew(k.token0, k.owner, b0);
-        _sendNew(k.token1, k.owner, b1);
-        emit Reentered(id, newId, pool);
+        if (k.bal0 > 0 && !IERC20(k.token0).transfer(k.owner, k.bal0)) revert TransferFailed();
+        if (k.bal1 > 0 && !IERC20(k.token1).transfer(k.owner, k.bal1)) revert TransferFailed();
+        emit Unparked(id, k.owner, k.bal0, k.bal1);
+        _maybeRetire();
+    }
+
+    /// @notice Take the position back as it is, with any AERO it earned.
+    function withdraw(uint256 tokenId) external lock {
+        Guarded memory g = _guarded[tokenId];
+        if (g.owner != msg.sender) revert NotOwner();
+        delete _guarded[tokenId];
+        _forget(tokenId);
+        _unstake(tokenId, g, g.owner);
+        npm.transferFrom(address(this), g.owner, tokenId);
+        emit Withdrawn(tokenId, g.owner);
+        _maybeRetire();
+    }
+
+    /// @notice Set how far behind simply holding the position may fall before the daily review
+    ///         closes it, in basis points (100 = 1%). Zero: the review only reports, never closes.
+    function setMaxLoss(uint256 tokenId, uint16 maxLossBps) external {
+        Guarded storage g = _guarded[tokenId];
+        if (g.owner != msg.sender) revert NotOwner();
+        if (maxLossBps >= 10_000) revert BadLimit();
+        g.maxLossBps = maxLossBps;
+        emit MaxLossSet(tokenId, maxLossBps);
+    }
+
+    /// @notice Name up to three other pools of the same two tokens (for example the same pair with a
+    ///         different price step) that this position may be moved into when they pay more.
+    ///         An empty list turns moving off.
+    function setAlternates(uint256 tokenId, address[] calldata pools) external {
+        Guarded storage g = _guarded[tokenId];
+        if (g.owner != msg.sender) revert NotOwner();
+        if (pools.length > MAX_ALTERNATES) revert TooManyAlternates();
+        (address t0, address t1) = _poolTokens(g.pool);
+        for (uint256 i = 0; i < pools.length; i++) {
+            (address a0, address a1) = _poolTokens(pools[i]);
+            if (a0 != t0 || a1 != t1 || pools[i] == g.pool) revert NotSamePair();
+        }
+        alternates[tokenId] = pools;
+        emit AlternatesSet(tokenId, pools);
+    }
+
+    /// @notice Name the pool that prices AERO for this position when its own pool has no AERO in it:
+    ///         a pool of AERO and one of the position's two tokens (for WETH/USDC, AERO/WETH or
+    ///         AERO/USDC). Owner only, so nobody can point the guard at a thin pool whose price is
+    ///         cheap to move. Zero turns it off.
+    function setPricePool(uint256 tokenId, address via) external {
+        Guarded storage g = _guarded[tokenId];
+        if (g.owner != msg.sender) revert NotOwner();
+        if (via != address(0)) {
+            meter.aeroPrice(g.pool, via); // reverts unless it prices AERO for this pool
+        } else {
+            (address t0, address t1) = _poolTokens(g.pool);
+            if (t0 != address(aero) && t1 != address(aero)) {
+                // parked coins go back in on AERO pay: a pair without AERO must keep its price (Codex 26.11)
+                if (_reenterOn[tokenId]) revert BadPricePool();
+                // without a price the AERO cannot be sold: compounding stops, the review pays out again (round 3)
+                delete _compound[tokenId];
+            }
+        }
+        _pricePool[tokenId] = via;
+        emit PricePoolSet(tokenId, via);
+    }
+
+    /// @notice Close at the review when sitting in the pool no longer pays: the AERO the pool pays
+    ///         (priced in token1) minus what the position is expected to lose to price swings
+    ///         (`netRate`) is below minus `bpsPerDay` basis points of its value a day. Owner only.
+    ///         Zero turns it off. Only staked positions earn AERO, so it only acts on those, and only
+    ///         once the pool's pay, price swings and AERO price have all been measured.
+    function setNetExit(uint256 tokenId, uint16 bpsPerDay) external {
+        Guarded storage g = _guarded[tokenId];
+        if (g.owner != msg.sender) revert NotOwner();
+        if (bpsPerDay >= 10_000) revert BadLimit();
+        _netExitBps[tokenId] = bpsPerDay;
+        emit NetExitSet(tokenId, bpsPerDay);
+    }
+
+    /// @notice Sends `amount` of the REACT this guard holds to its clock on Reactive Network, with msg.value as the
+    ///         bridge fee (the bridge returns any excess here, to the reserve). The factory does it right after buying
+    ///         the REACT; the owner does it to resend REACT that a failed delivery brought back here.
+    function sendToClock(uint256 amount) external payable lock {
+        if (address(this) == self) revert NotGuarded();
+        if (user == address(0) || (msg.sender != factory && msg.sender != user)) revert NotOwner();
+        if (retired) revert Retired_();
+        IFactoryV2 f = IFactoryV2(factory);
+        address r = f.REACT();
+        address b = f.BRIDGE();
+        if (amount == 0 || IERC20(r).balanceOf(address(this)) < amount + _parkedTotal[r]) revert TooLittleReceived();
+        IERC20(r).approve(b, amount);
+        IReactBridgeV2(b).bridge{value: msg.value}(
+            uint256(keccak256(abi.encode(address(this), block.number, amount))), timer, amount
+        );
+    }
+
+    /// @notice The owner takes REACT on this guard (for example brought back by a failed delivery) to their wallet.
+    function takeReact() external lock {
+        if (address(this) == self) revert NotGuarded();
+        if (user == address(0) || msg.sender != user) revert NotOwner();
+        address r = IFactoryV2(factory).REACT();
+        uint256 free = IERC20(r).balanceOf(address(this)) - _parkedTotal[r];
+        if (free > 0 && !IERC20(r).transfer(user, free)) revert TransferFailed();
+    }
+
+    /// @notice Anyone may settle what the callback proxy is owed from this guard's own ETH, so callbacks resume.
+    function coverDebt() external {
+        if (address(this) == self) revert NotGuarded();
+        _coverDebt();
+    }
+
+    /// @notice ETH the owner can take back now: the reserve minus what the callback proxy is owed.
+    function freeReserve() external view returns (uint256) {
+        uint256 d = _SERVICE_PROVIDER.debt(address(this));
+        return address(this).balance > d ? address(this).balance - d : 0;
     }
 }

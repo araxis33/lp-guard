@@ -49,18 +49,33 @@ contract MockSystemV2 {
         deposited[a] += msg.value;
     }
 
-    receive() external payable {}
+    /// Paying the system contract directly settles the payer's debt (AbstractPayer._coverDebt does this).
+    receive() external payable {
+        uint256 d = debtOf[msg.sender];
+        debtOf[msg.sender] = d > msg.value ? d - msg.value : 0;
+        paid[msg.sender] += msg.value;
+    }
+
+    mapping(address => uint256) public paid;
 }
 
 contract MockReactiveBridge is IReactiveBridge {
     address public lastRecipient;
     uint256 public lastAmount;
     address public lastSender;
+    uint256 public total;
+    bool public paused;
+
+    function setPaused(bool p) external {
+        paused = p;
+    }
 
     function bridge(uint256, address recipient) external payable {
+        require(!paused, "paused");
         lastRecipient = recipient;
         lastAmount = msg.value;
         lastSender = msg.sender;
+        total += msg.value;
     }
 }
 
@@ -145,9 +160,10 @@ contract TimerTest is Test {
         (bool ok,) = predicted.call{value: 10 ether}("");
         assertTrue(ok);
         assertTrue(t.running());
-        assertEq(sys.subs(), subsBefore + 2); // Cron + the guard's Retired
+        assertEq(sys.subs(), subsBefore + 1); // Cron (the guard's Retired was subscribed at setup)
         assertEq(predicted.balance, 10 ether - REG_FEE);
-        assertEq(sys.deposited(address(hub)), REG_FEE); // the hub put the fee straight into its reserve
+        assertEq(address(hub).balance, REG_FEE); // the fee stays on the hub's own balance
+        assertEq(sys.deposited(predicted), 0, "nothing of the owner's REACT went into system reserves");
     }
 
     function test_reactAfterDelivery_startsAtOnce_andGasStaysUnderTheCap() public {
@@ -168,8 +184,8 @@ contract TimerTest is Test {
         _created(guard, owner, predicted, 1 hours);
         GuardTimer t = GuardTimer(payable(predicted));
         assertFalse(t.running());
-        vm.expectRevert(GuardTimer.NotEnough.selector);
-        t.start();
+        t.poke(); // not enough yet: does nothing
+        assertFalse(t.running());
         vm.deal(address(this), 1 ether);
         (bool ok,) = predicted.call{value: 1 ether}("");
         assertTrue(ok);
@@ -207,8 +223,10 @@ contract TimerTest is Test {
         vm.expectRevert(GuardTimer.Done.selector);
         t.initialize(makeAddr("x"), makeAddr("y"), 1);
         GuardTimer impl = GuardTimer(payable(hub.implementation()));
-        vm.expectRevert(GuardTimer.Done.selector);
-        impl.start();
+        vm.deal(address(impl), 1 ether);
+        impl.poke(); // the implementation never sends anything anywhere
+        assertEq(address(impl).balance, 1 ether);
+        assertEq(br.total(), 0);
     }
 
     function test_clock_reviewDaily_checksAtTheOwnersPace() public {
@@ -228,9 +246,16 @@ contract TimerTest is Test {
         assertEq(r.chainId, BASE);
         assertEq(r.payload, abi.encodeWithSignature("checkByReactive(address)", address(0)));
         _skip(22 hours);
+        uint256 n1 = sys.reqCount();
         _tick(t);
-        r = sys.req(sys.reqCount() - 1);
+        // a review day asks for the review AND the check, each with its own gas
+        assertEq(sys.reqCount(), n1 + 2);
+        r = sys.req(n1);
         assertEq(r.payload, abi.encodeWithSignature("reviewByReactive(address)", address(0)));
+        assertEq(r.gasLimit, t.REVIEW_GAS());
+        r = sys.req(n1 + 1);
+        assertEq(r.payload, abi.encodeWithSignature("checkByReactive(address)", address(0)));
+        assertEq(r.gasLimit, t.CHECK_GAS());
     }
 
     function test_retired_stopsAndReturnsTheRestToTheOwnerOnBase() public {
@@ -249,11 +274,102 @@ contract TimerTest is Test {
         assertEq(br.lastRecipient(), owner);
         assertEq(br.lastSender(), predicted);
         // balance minus debt minus the margin kept for this reaction's own bill
-        assertEq(br.lastAmount(), 10 ether - REG_FEE - 0.25 ether - MIN_START);
+        assertEq(br.lastAmount(), 10 ether - REG_FEE - 0.25 ether - t.LAST_BILL());
         // no more callbacks after retiring
         uint256 n = sys.reqCount();
         _skip(2 days);
         _tick(t);
         assertEq(sys.reqCount(), n);
+    }
+
+    // ---- Codex v2 r1: #2 retirement never missed, #3 REACT always refundable, #4 delivery never refused ----
+
+    function test_retiredBeforeAnyReact_theLateDeliveryGoesStraightHome() public {
+        address predicted = hub.timerAddress(guard);
+        _created(guard, owner, predicted, 1 hours); // no REACT yet
+        GuardTimer t = GuardTimer(payable(predicted));
+        _retiredLog(t, guard); // heard: subscribed at setup, before any REACT
+        assertTrue(t.retired());
+        sys.setDebt(predicted, 0.01 ether); // that reaction was billed to an empty timer
+        vm.deal(address(this), 5 ether);
+        (bool ok,) = predicted.call{value: 5 ether}("");
+        assertTrue(ok);
+        assertFalse(t.running(), "never started for an empty guard");
+        assertEq(sys.debt(predicted), 0, "the debt is settled first");
+        assertEq(br.lastRecipient(), owner);
+        assertEq(br.lastAmount(), 5 ether - 0.01 ether, "everything else goes home, no fee to the hub");
+        assertEq(address(hub).balance, 0);
+    }
+
+    function test_runningTopUp_paysOnlyTheDebt_restStaysRefundable() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        sys.setDebt(predicted, 0.3 ether); // ran dry for a while
+        vm.deal(address(this), 2 ether);
+        (bool ok,) = predicted.call{value: 2 ether}("");
+        assertTrue(ok);
+        assertEq(sys.debt(predicted), 0);
+        assertEq(sys.paid(predicted), 0.3 ether, "exactly the debt");
+        assertEq(sys.deposited(predicted), 0, "nothing parked in reserves it could never leave");
+        assertEq(predicted.balance, 10 ether - REG_FEE + 2 ether - 0.3 ether);
+        // at retirement all of it but the last bill goes home
+        _retiredLog(t, guard);
+        assertEq(br.lastAmount(), 10 ether - REG_FEE + 2 ether - 0.3 ether - t.LAST_BILL());
+    }
+
+    function test_refund_isRepeatable_lateArrivalsAndLeftoversGoHome() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        br.setPaused(true); // the bridge refuses at retirement
+        _retiredLog(t, guard);
+        assertTrue(t.retired());
+        assertEq(br.total(), 0);
+        assertEq(predicted.balance, 10 ether - REG_FEE, "kept, not lost");
+        br.setPaused(false);
+        t.poke(); // anyone, later
+        assertEq(br.total(), 10 ether - REG_FEE, "all of it: no reaction bill to keep back outside a reaction");
+        // a top-up that was in flight arrives after retirement: straight home
+        vm.deal(address(this), 3 ether);
+        (bool ok,) = predicted.call{value: 3 ether}("");
+        assertTrue(ok);
+        assertEq(br.total(), 13 ether - REG_FEE);
+        assertEq(predicted.balance, 0);
+        // a second Retired (the guard repeats it) changes nothing
+        uint256 unsubs = sys.unsubs();
+        _retiredLog(t, guard);
+        assertEq(sys.unsubs(), unsubs);
+    }
+
+    function test_delivery_neverReverts_evenWithLittleGas() public {
+        address predicted = hub.timerAddress(guard);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        vm.deal(address(this), 10 ether);
+        (bool ok,) = predicted.call{value: 10 ether, gas: 50_000}("");
+        assertTrue(ok, "accepted");
+        assertFalse(t.running(), "too little gas to start: kept for later");
+        t.poke();
+        assertTrue(t.running());
+    }
+
+    function test_hub_mismatchDeploysNothing_andFeeSettlesItsDebt() public {
+        address wrong = makeAddr("wrongTimer");
+        _created(guard, owner, wrong, 1 hours);
+        assertEq(hub.timerOf(guard), address(0));
+        assertEq(hub.timerAddress(guard).code.length, 0);
+        // a later, correct announcement deploys it
+        _created(guard, owner, hub.timerAddress(guard), 1 hours);
+        assertEq(hub.timerOf(guard), hub.timerAddress(guard));
+        // the hub ran into debt: the next fee settles it, the rest stays on its balance
+        sys.setDebt(address(hub), 0.2 ether);
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = address(hub).call{value: 1 ether}("");
+        assertTrue(ok);
+        assertEq(sys.debt(address(hub)), 0);
+        assertEq(address(hub).balance, 0.8 ether);
     }
 }

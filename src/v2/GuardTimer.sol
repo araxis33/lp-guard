@@ -21,11 +21,15 @@ interface IReactiveBridge {
 ///         address the factory on Base knows in advance, so the owner's REACT is bridged straight to it before
 ///         or after it exists. It spends only that REACT: nobody else's position is paid from it.
 ///
-///         On a Cron tick it asks the position's guard on Base for the check (every `checkEvery`) or the daily
-///         review. When the guard reports `Retired` (the position left the guard), it stops and sends what is
-///         left of its REACT back to the owner on Base through the REACT bridge.
+///         On a Cron tick it asks the position's guard on Base for the check (every `checkEvery`) and, once a
+///         day, for the review as well. When the guard reports `Retired` (the position left the guard), it stops
+///         and sends what is left of its REACT back to the owner on Base through the REACT bridge.
 ///
-///         It has no owner: nobody, including its deployer, can stop it early or take its REACT.
+///         The REACT stays on the timer's own balance (Reactive bills a reaction from it); only an actual debt is
+///         ever paid to the system contract, so whatever is not spent can always be sent back.
+///
+///         It has no owner: nobody, including its deployer, can stop it early or take its REACT. Anyone may
+///         `poke` it: settle its debt from its own balance, start it once funded, or send the rest back once retired.
 ///
 ///         Deployed once as an implementation by the hub; every timer is an EIP-1167 clone of it (a full copy
 ///         would not fit in one reaction's gas), set up once by the hub with `initialize`.
@@ -33,13 +37,18 @@ contract GuardTimer is AbstractReactive {
     address public constant CRON = 0x0000000000000000000000000000000000fffFfF;
     /// @dev keccak256("Cron1000(uint256)"): about every 13-17 minutes. Every tick is billed to this timer.
     uint256 public constant CRON_TOPIC = 0xe20b31294d84c3661ddc8f423abb9c70310d0cf172aa2714ead78029b325e3f4;
-    /// @dev PositionGuard v2: emitted once when its position is gone for good (withdrawn or closed out).
+    /// @dev PositionGuard v2: emitted when its position is gone for good, and again on every callback after that.
     uint256 public constant RETIRED_TOPIC = uint256(keccak256("Retired(address)"));
     uint32 public constant REVIEW_EVERY = 1 days;
     /// @notice Gas for the callbacks on Base (one position per guard): v1.2 measured check 0.41-0.46M,
     ///         review 0.9M, close with swap 2.0M, move ~2.5M. Billed on gas used, not on this limit.
     uint64 public constant CHECK_GAS = 3_000_000;
     uint64 public constant REVIEW_GAS = 4_000_000;
+    /// @notice Kept back when the retiring reaction sends the REACT home: that reaction is billed after it runs.
+    ///         Whatever of it is not billed goes home at the next `poke` (anyone, or the next REACT that arrives).
+    uint256 public constant LAST_BILL = 0.1 ether;
+    /// @notice Gas a delivery gives `poke` from `receive`; with less, the REACT is just kept (anyone pokes later).
+    uint256 public constant POKE_GAS = 400_000;
 
     uint256 public immutable originChainId;
     address public immutable hub;
@@ -60,9 +69,9 @@ contract GuardTimer is AbstractReactive {
     event Started(uint64 time);
     event CheckRequested(uint64 time);
     event ReviewRequested(uint64 time);
-    event Retired(uint256 returned);
+    event Retired();
+    event Returned(uint256 amount);
 
-    error NotEnough();
     error Done();
     error NotHub();
 
@@ -77,7 +86,8 @@ contract GuardTimer is AbstractReactive {
         retired = true;
     }
 
-    /// @notice Set up a clone once, right after the hub deployed it. Starts the clock if the REACT is here.
+    /// @notice Set up a clone once, right after the hub deployed it. Listens for the guard's `Retired` from now on
+    ///         (even before any REACT is here), and starts the clock if the REACT already arrived.
     function initialize(address guard_, address owner_, uint32 every_) external {
         if (msg.sender != hub) revert NotHub();
         if (initialized) revert Done();
@@ -85,36 +95,37 @@ contract GuardTimer is AbstractReactive {
         guard = guard_;
         owner = owner_;
         checkEvery = every_;
-        // starts now if the REACT is here; if not (or the start fails) the delivery or anyone's start() does it
-        try this.start() {} catch {}
+        SYSTEM.subscribe(originChainId, guard_, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        // a start that fails here is retried by the next delivery or anyone's poke
+        try this.poke() {} catch {}
     }
 
-    /// @notice Accepts REACT (the bridge delivers the owner's REACT here) and switches the clock on as soon as
-    ///         there is enough. Never reverts, so a delivery is never refused.
+    /// @notice Accepts REACT (the bridge delivers the owner's REACT here) and never reverts, so a delivery is never
+    ///         refused: the only thing it does is a gas-capped `poke`, whose failure is ignored.
     receive() external payable override(AbstractPayer, IPayer) {
-        if (retired || !initialized) return;
-        if (!running) {
-            _tryStart();
-        } else if (msg.value != 0) {
-            // settles a debt run up while the balance was short, so the clock goes on
-            try IReserveDeposit(address(SYSTEM)).depositTo{value: msg.value}(address(this)) {} catch {}
+        if (gasleft() > POKE_GAS + 20_000) {
+            try this.poke{gas: POKE_GAS}() {} catch {}
         }
     }
 
-    /// @notice Anyone may switch the clock on once the REACT is here (normally the delivery does it).
-    function start() external {
-        if (retired || running || !initialized) revert Done();
-        if (!_tryStart()) revert NotEnough();
+    /// @notice Anyone, any time, as often as they like: pays this timer's debt from its own balance (so its
+    ///         reactions run again), then switches the clock on if enough REACT is here, or, once retired, sends
+    ///         everything left to the owner on Base. Does nothing it cannot do yet.
+    function poke() external {
+        // the implementation (no guard, no owner) and a clone not yet set up do nothing
+        if (!initialized || guard == address(0)) return;
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (debt != 0) {
+            if (address(this).balance < debt) return;
+            _pay(payable(address(_SERVICE_PROVIDER)), debt);
+        }
+        if (retired) _sendHome(0);
+        else if (!running) _tryStart();
     }
 
-    /// @notice Anyone may settle this timer's debt from its own balance.
-    function coverDebt() external {
-        _coverDebt();
-    }
-
-    function _tryStart() internal returns (bool) {
+    function _tryStart() internal {
         uint256 need = feePaid ? minStart : minStart + regFee;
-        if (address(this).balance < need) return false;
+        if (address(this).balance < need) return;
         if (!feePaid) {
             feePaid = true;
             _pay(payable(hub), regFee);
@@ -124,50 +135,52 @@ contract GuardTimer is AbstractReactive {
         lastCheck = now_;
         lastReview = now_;
         SYSTEM.subscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
-        SYSTEM.subscribe(originChainId, guard, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
         emit Started(now_);
-        return true;
     }
 
     function react(LogRecord calldata log_) external onlySystem {
-        if (retired) return;
         if (log_.chainId == originChainId && log_.contractAddress == guard && log_.topic0 == RETIRED_TOPIC) {
-            _retire();
+            if (!retired) _retire();
             return;
         }
+        if (retired || !running) return;
         if (log_.chainId != block.chainid || log_.contractAddress != CRON || log_.topic0 != CRON_TOPIC) return;
         uint64 now_ = uint64(block.timestamp);
+        // the review and the check are separate callbacks with their own gas: a review day still checks
         if (now_ >= lastReview + REVIEW_EVERY) {
-            // the review keeps price snapshots too, so it stands in for that period's check
             lastReview = now_;
-            lastCheck = now_;
             _callback(REVIEW_GAS, "reviewByReactive(address)");
             emit ReviewRequested(now_);
-        } else if (now_ >= lastCheck + checkEvery) {
+        }
+        if (now_ >= lastCheck + checkEvery) {
             lastCheck = now_;
             _callback(CHECK_GAS, "checkByReactive(address)");
             emit CheckRequested(now_);
         }
     }
 
-    /// @dev Stops for good and returns the rest of the REACT to the owner on Base.
+    /// @dev Stops for good and sends the REACT home, keeping LAST_BILL for this reaction's own bill.
     function _retire() internal {
         retired = true;
-        running = false;
-        SYSTEM.unsubscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
         SYSTEM.unsubscribe(originChainId, guard, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        if (running) {
+            running = false;
+            SYSTEM.unsubscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        }
+        emit Retired();
+        _sendHome(LAST_BILL);
+    }
+
+    /// @dev Bridges everything above the debt and `keep` to the owner on Base. A bridge that refuses (too little
+    ///      to cover its fee, bridging paused) leaves the REACT here for the next `poke`.
+    function _sendHome(uint256 keep) internal {
         uint256 debt = _SERVICE_PROVIDER.debt(address(this));
         uint256 bal = address(this).balance;
-        uint256 back = bal > debt ? bal - debt : 0;
-        // this reaction is billed after it runs: keep a margin for it
-        back = back > minStart ? back - minStart : 0;
-        if (back != 0) {
-            try bridge.bridge{value: back}(uint256(keccak256(abi.encode(address(this), block.number))), owner) {}
-            catch {
-                back = 0;
-            }
-        }
-        emit Retired(back);
+        if (bal <= debt + keep) return;
+        uint256 back = bal - debt - keep;
+        try bridge.bridge{value: back}(uint256(keccak256(abi.encode(address(this), block.number, bal))), owner) {
+            emit Returned(back);
+        } catch {}
     }
 
     function _callback(uint64 gas, string memory sig) internal {
