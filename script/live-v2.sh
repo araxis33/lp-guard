@@ -61,7 +61,7 @@ SIGNER=$(read_ wallet address --private-key "$LIVE_PRIVATE_KEY")
 
 # the state file belongs to one signer, these chains, this committed source tree and these constants
 [ -z "$(git status --porcelain src)" ] || { echo "src/ has uncommitted changes: commit them first"; exit 1; }
-CFG=$(read_ keccak "$(lc "$SIGNER")|$BASE_ID|$REACT_ID|$(git rev-parse HEAD:src)|$PROXY|$NPM|$AERO|$SUGAR|$WREACT|$BASE_BRIDGE|$REACT_BRIDGE|$KYBER|$REG_FEE|$MIN_START|$MIN_REACT|$MIN_CHECK_RESERVE|$HUB_VALUE")
+CFG=$(read_ keccak "cfg|$(lc "$SIGNER")|$BASE_ID|$REACT_ID|$(git rev-parse HEAD:src)|$PROXY|$NPM|$AERO|$SUGAR|$WREACT|$BASE_BRIDGE|$REACT_BRIDGE|$KYBER|$REG_FEE|$MIN_START|$MIN_REACT|$MIN_CHECK_RESERVE|$HUB_VALUE")
 if [ -z "${CFG_SAVED:-}" ]; then save CFG_SAVED "$CFG"; CFG_SAVED=$CFG
 elif [ "$CFG_SAVED" != "$CFG" ]; then echo "$STATE was made with another signer/chains/source/constants: refusing to reuse it"; exit 1; fi
 
