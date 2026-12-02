@@ -23,6 +23,9 @@ contract TimerHub is AbstractReactive {
     uint256 public constant GUARD_CREATED =
         uint256(keccak256("GuardCreated(address,address,address,uint32,bool)"));
 
+    /// @dev The same budget the timer gives `poke` on a delivery.
+    uint256 internal constant POKE_GAS = 400_000;
+
     uint256 public immutable originChainId; // Base
     address public immutable factory; // GuardFactory on Base
     /// @notice The timer every clone runs (deployed by this hub in its constructor).
@@ -96,7 +99,7 @@ contract TimerHub is AbstractReactive {
         if (known != address(0)) {
             // the owner's announce from Base: wake the clock, or stop it if the guard retired (never reverts)
             if (gone) try GuardTimer(payable(known)).hubRetire() {} catch {}
-            else try GuardTimer(payable(known)).poke{gas: 300_000}() {} catch {}
+            else try GuardTimer(payable(known)).poke{gas: POKE_GAS}() {} catch {}
             return;
         }
         // the factory and this hub must agree on where the clock is, or the owner's REACT went elsewhere: deploy

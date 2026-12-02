@@ -58,8 +58,12 @@ contract GuardFactory {
     mapping(address guard => uint32) public everyOf;
     /// @notice When `announce` last repeated a guard's GuardCreated.
     mapping(address guard => uint64) public announcedAt;
-    /// @notice Least time between two announcements of the same guard (each one is a reaction the hub pays for).
-    uint64 public constant ANNOUNCE_GAP = 1 hours;
+    /// @notice Least time between two announcements of the same guard (each one is a reaction the hub pays for,
+    ///         ~0.03-0.04 REACT), and how many a guard gets: together less than the fee its clock pays the hub.
+    uint64 public constant ANNOUNCE_GAP = 1 days;
+    uint8 public constant MAX_ANNOUNCE = 10;
+    /// @notice Announcements each guard has used.
+    mapping(address guard => uint8) public announced;
 
     uint256 private locked = 1;
     /// @dev ETH that was in the factory before this call (never the caller's); only the rest is refunded.
@@ -167,7 +171,7 @@ contract GuardFactory {
         address timer;
         (guard, timer) = _make(f);
         tokenId = IGuardV2(guard).open(p);
-        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard);
+        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard, MIN_REACT);
     }
 
     /// @notice Door 2: protect a position the caller already has (an Aero Slipstream NFT approved to the guard).
@@ -181,7 +185,7 @@ contract GuardFactory {
         address timer;
         (guard, timer) = _make(f);
         IGuardV2(guard).deposit(tokenId, stake, graceSeconds);
-        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard);
+        _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard, MIN_REACT);
     }
 
     /// @notice Anyone may add ETH for a guard's Base callbacks and REACT for its clock. A retired guard takes
@@ -195,7 +199,8 @@ contract GuardFactory {
             // still short of the debt: the ETH stays on the guard and the next top-up settles it
             try IGuardV2(guard).coverDebt() {} catch {}
         }
-        uint256 bridged = f.swapEth == 0 ? 0 : _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard);
+        // a top-up only has to cover what is missing (for example a delivery short of the start by the bridge fee)
+        uint256 bridged = f.swapEth == 0 ? 0 : _buyAndBridge(f, msg.value - f.checkEth - f.swapEth, guard, 0);
         emit ChecksFunded(guard, msg.sender, bridged, f.checkEth);
     }
 
@@ -207,8 +212,9 @@ contract GuardFactory {
         address owner = ownerOf[guard];
         if (owner == address(0)) revert NotGuard();
         if (msg.sender != owner) revert NotOwner();
-        if (block.timestamp < announcedAt[guard] + ANNOUNCE_GAP) revert TooSoon();
+        if (block.timestamp < announcedAt[guard] + ANNOUNCE_GAP || announced[guard] >= MAX_ANNOUNCE) revert TooSoon();
         announcedAt[guard] = uint64(block.timestamp);
+        ++announced[guard];
         emit GuardCreated(owner, guard, timerAddress(guard), everyOf[guard], IGuardV2(guard).retired());
     }
 
@@ -234,12 +240,15 @@ contract GuardFactory {
 
     /// @dev REACT for one guard's clock: bought with `swapEth`, handed to the guard, which bridges it to its clock
     ///      with `feeEth` as the bridge fee (the bridge returns any excess to the guard's reserve).
-    function _buyAndBridge(Funding calldata f, uint256 feeEth, address guard) internal returns (uint256 got) {
+    function _buyAndBridge(Funding calldata f, uint256 feeEth, address guard, uint256 least)
+        internal
+        returns (uint256 got)
+    {
         uint256 before = REACT.balanceOf(address(this));
         (bool ok,) = ROUTER.call{value: f.swapEth}(f.swapData);
         if (!ok) revert SwapFailed();
         got = REACT.balanceOf(address(this)) - before;
-        if (got < f.minReact || got < MIN_REACT) revert TooLittleReact(got);
+        if (got == 0 || got < f.minReact || got < least) revert TooLittleReact(got);
         if (!REACT.transfer(guard, got)) revert TransferFailed();
         IGuardV2(guard).sendToClock{value: feeEth}(got);
     }

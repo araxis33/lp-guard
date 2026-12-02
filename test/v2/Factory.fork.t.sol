@@ -11,7 +11,7 @@ import {GuardMeter} from "../../src/GuardMeter.sol";
 import {GuardFactory, IReactBridge, IERC20 as IReact} from "../../src/v2/GuardFactory.sol";
 import {TimerHub} from "../../src/v2/TimerHub.sol";
 import {IReactiveBridge} from "../../src/v2/GuardTimer.sol";
-import {ICLPool, IERC20, INonfungiblePositionManager} from "../../src/interfaces/IAero.sol";
+import {ICLPool, IERC20, INonfungiblePositionManager, ISugarHelper} from "../../src/interfaces/IAero.sol";
 import {MockSystemV2} from "./Timer.t.sol";
 
 /// The v2 functions a guard answers to (through its fallback), on top of v1's.
@@ -23,6 +23,7 @@ interface IGuardV2T is IGuard {
     function retired() external view returns (bool);
     function setPriceExit(int24 below, int24 above, bool on) external;
     function priceExit() external view returns (int24, int24, bool, uint64);
+    function checkNow() external;
     function withdrawReserve(uint256 amount) external;
     function freeReserve() external view returns (uint256);
     function sendToClock(uint256 amount) external payable;
@@ -84,6 +85,13 @@ contract Seller2 {
             int256(IERC20(token).balanceOf(address(this))),
             zeroForOne ? 4295128740 : 1461446703485210103287273052203988822378723970341,
             abi.encode(token)
+        );
+    }
+
+    /// Sells until the pool's price reaches `limit` (or the balance runs out).
+    function sellTo(address pool, address token, bool zeroForOne, uint160 limit) external {
+        ICLPool(pool).swap(
+            address(this), zeroForOne, int256(IERC20(token).balanceOf(address(this))), limit, abi.encode(token)
         );
     }
 
@@ -403,8 +411,8 @@ contract FactoryForkTest is Test {
         g.setPriceExit(now_ - 300, now_ + 100_000, true);
         // a real sell of WETH pushes the price under the lower limit
         Seller2 s = new Seller2();
-        deal(WETH, address(s), 3_000e18);
-        s.sell(CL50, WETH, true);
+        _push(s, CL50, now_ - 500);
+        _push(s, CL100, now_ - 500); // a real move: the other pool of the pair goes along
         (, int24 low,,,,) = ICLPool(CL50).slot0();
         console2.log("price moved by ticks:", int256(now_) - int256(low));
         _skip(31 minutes); // the 30-minute average follows
@@ -449,8 +457,8 @@ contract FactoryForkTest is Test {
         vm.prank(user);
         g.setPriceExit(now_ - 300, now_ + 100_000, true);
         Seller2 s = new Seller2();
-        deal(WETH, address(s), 3_000e18);
-        s.sell(CL50, WETH, true);
+        _push(s, CL50, now_ - 500);
+        _push(s, CL100, now_ - 500);
         _skip(1 minutes); // spot is far below, the 30-minute average has not followed: pushed
         _check(g);
         (,,, uint64 seenAt) = g.priceExit();
@@ -544,7 +552,7 @@ contract FactoryForkTest is Test {
         vm.prank(user);
         vm.expectRevert(GuardFactory.TooSoon.selector);
         factory.announce(address(g));
-        _skip(1 hours);
+        _skip(1 days);
         vm.recordLogs();
         vm.prank(user);
         factory.announce(address(g));
@@ -560,7 +568,7 @@ contract FactoryForkTest is Test {
         uint256 id = g.reviewList(0);
         vm.prank(user);
         g.withdraw(id);
-        _skip(1 hours);
+        _skip(1 days);
         vm.recordLogs();
         vm.prank(user);
         factory.announce(address(g));
@@ -642,6 +650,10 @@ contract FactoryForkTest is Test {
     function test_netExitAndAlternates_needAPriceForAero() public {
         (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
         vm.startPrank(user);
+        // the route cannot be taken away while moves depend on it
+        vm.expectRevert(GuardCore.BadPricePool.selector);
+        g.setPricePool(id, address(0));
+        g.setAlternates(id, new address[](0));
         g.setPricePool(id, address(0)); // WETH/USDC has no AERO in it
         vm.expectRevert(GuardCore.BadPricePool.selector);
         g.setNetExit(id, 10);
@@ -650,5 +662,58 @@ contract FactoryForkTest is Test {
         vm.expectRevert(GuardCore.BadPricePool.selector);
         g.setAlternates(id, alts);
         vm.stopPrank();
+    }
+
+    // ---- Codex v2 r3 ----
+
+    /// Sells WETH into `pool` until its price is at `tick`: a market move of a known size, not a crash to zero.
+    function _push(Seller2 s, address pool, int24 tick) internal {
+        deal(WETH, address(s), 3_000e18);
+        s.sellTo(pool, WETH, true, ISugarHelper(SUGAR).getSqrtRatioAtTick(tick));
+    }
+
+    /// One thin pool pushed on its own does not close for good while the pair's other pool disagrees.
+    function test_priceExit_onePoolPushedAlone_isDeferred() public {
+        grace = 0;
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        (, int24 now_,,,,) = ICLPool(CL50).slot0();
+        vm.prank(user);
+        g.setPriceExit(now_ - 300, now_ + 100_000, true);
+        Seller2 s = new Seller2();
+        _push(s, CL50, now_ - 500); // CL100 stays where the market is
+        _skip(31 minutes);
+        _check(g);
+        _skip(31 minutes);
+        vm.recordLogs();
+        _check(g);
+        (address owner,,,,,,) = g.guarded(id);
+        assertEq(owner, user, "kept: the other pool of the pair disagrees");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool deferred;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].topics[0] == keccak256("CloseDeferred(uint256,int24,int24)")) deferred = true;
+        }
+        assertTrue(deferred, "and says so");
+    }
+
+    function test_announce_limitedToTenAndADayApart() public {
+        (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        for (uint256 i; i < 10; i++) {
+            _skip(1 days);
+            vm.prank(user);
+            factory.announce(address(g));
+        }
+        _skip(1 days);
+        vm.prank(user);
+        vm.expectRevert(GuardFactory.TooSoon.selector);
+        factory.announce(address(g));
+    }
+
+    function test_checkNow_ownerRunsTheCheckFromBase() public {
+        (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        vm.expectRevert(GuardCore.NotOwner.selector);
+        g.checkNow();
+        vm.prank(user);
+        g.checkNow();
     }
 }

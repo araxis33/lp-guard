@@ -258,12 +258,12 @@ contract TimerTest is Test {
         _tick(t);
         // a review day asks for the review AND the check, each with its own gas
         assertEq(sys.reqCount(), n1 + 2);
-        r = sys.req(n1);
-        assertEq(r.payload, abi.encodeWithSignature("reviewByReactive(address)", address(0)));
-        assertEq(r.gasLimit, t.REVIEW_GAS());
-        r = sys.req(n1 + 1);
+        r = sys.req(n1); // protection first
         assertEq(r.payload, abi.encodeWithSignature("checkByReactive(address)", address(0)));
         assertEq(r.gasLimit, t.CHECK_GAS());
+        r = sys.req(n1 + 1);
+        assertEq(r.payload, abi.encodeWithSignature("reviewByReactive(address)", address(0)));
+        assertEq(r.gasLimit, t.REVIEW_GAS());
     }
 
     function test_retired_stopsAndReturnsTheRestToTheOwnerOnBase() public {

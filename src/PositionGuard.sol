@@ -3,6 +3,7 @@ pragma solidity ^0.8.29;
 
 import {GuardCore} from "./GuardCore.sol";
 import {MulDiv} from "./lib/MulDiv.sol";
+import {PoolMath} from "./lib/PoolMath.sol";
 import {ICLPool, ICLGauge, IERC20, INonfungiblePositionManager} from "./interfaces/IAero.sol";
 
 /// @dev Functions of GuardExt the guard calls on itself (they reach GuardExt through `fallback`).
@@ -85,7 +86,10 @@ contract PositionGuard is GuardCore {
         }
         uint256 done;
         for (; done < n; done++) {
-            if (gasleft() < GAS_PER_REVIEW + 50_000) break;
+            if (gasleft() < GAS_PER_REVIEW + 50_000) {
+                emit RunCut(ids[done]); // too little gas reached the guard: this one waits for the next run
+                break;
+            }
             try this.reviewOne{gas: GAS_PER_REVIEW}(ids[done]) {}
             catch {
                 emit CheckFailed(ids[done]);
@@ -95,6 +99,20 @@ contract PositionGuard is GuardCore {
         reviewCursor = start + done;
         _maybeRetire();
     }
+
+    /// @notice v2: the owner runs the hourly check now, from Base, without waiting for the clock (price exit,
+    ///         out-of-range close, snapshots). Owner only; costs the owner's gas, not the reserve.
+    function checkNow() external lock {
+        if (user == address(0) || msg.sender != user) revert NotOwner();
+        if (_reviewList.length != 0) {
+            _swapRoom(_reviewList[0]);
+            this.checkOne(_reviewList[0]);
+        }
+        _maybeRetire();
+    }
+
+    /// @notice v2: a run stopped before `tokenId` because too little of the callback's gas reached the guard.
+    event RunCut(uint256 indexed tokenId);
 
     /// @dev v2: a clock that still asks after the guard retired missed `Retired` (it did not exist yet, had no
     ///      REACT, or was in debt): say it again, so it stops and sends its REACT back.
@@ -127,7 +145,10 @@ contract PositionGuard is GuardCore {
         }
         uint256 done;
         for (; done < n; done++) {
-            if (gasleft() < GAS_PER_CHECK + 50_000) break;
+            if (gasleft() < GAS_PER_CHECK + 50_000) {
+                emit RunCut(ids[done]);
+                break;
+            }
             try this.checkOne{gas: GAS_PER_CHECK}(ids[done]) {}
             catch {
                 emit CheckFailed(ids[done]);
@@ -182,6 +203,18 @@ contract PositionGuard is GuardCore {
             return false;
         }
         if (block.timestamp < x.seenAt + TWAP_WINDOW) return false;
+        // the exit is for good: other pools of the same pair (its alternates) must agree, so one thin pool pushed
+        // on its own cannot trigger it; in a real move every pool of the pair goes along (Codex v2 r3)
+        address[] storage alts = alternates[tokenId];
+        for (uint256 i = 0; i < alts.length; i++) {
+            try PoolMath.twapTick(alts[i]) returns (int24 a) {
+                int24 d = a > avg ? a - avg : avg - a;
+                if (d > 2 * MAX_SPOT_DEVIATION) {
+                    emit CloseDeferred(tokenId, spot, avg);
+                    return false;
+                }
+            } catch {}
+        }
         _px.seenAt = 0;
         emit PriceExitDue(tokenId, avg);
         _closeOut(tokenId, g);

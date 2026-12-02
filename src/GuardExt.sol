@@ -159,13 +159,15 @@ contract GuardExt is GuardCore {
     }
 
     /// @dev v2: new exposure (going back in, moving) only while the owner's price exit stands clear: no first
-    ///      sighting waiting for its confirmation, and neither the average nor the current price past a limit.
+    ///      sighting still waiting for its confirmation (a stale one, past PRICE_STALE, no longer counts), and
+    ///      neither the average nor the current price past a limit.
     function _limitsHold(address pool) internal view {
         PriceExit memory x = _px;
         if (!x.on) return;
         int24 avg = _twapTick(pool);
         (, int24 spot,,,,) = ICLPool(pool).slot0();
-        if (x.seenAt != 0 || avg <= x.below || avg >= x.above || spot <= x.below || spot >= x.above) revert Pushed();
+        bool pending = x.seenAt != 0 && block.timestamp <= x.seenAt + PRICE_STALE;
+        if (pending || avg <= x.below || avg >= x.above || spot <= x.below || spot >= x.above) revert Pushed();
     }
 
     /// @dev Closes the position into the guard and opens one of the same width around the price in
@@ -179,6 +181,7 @@ contract GuardExt is GuardCore {
         bool re = _reenterOn[tokenId];
         address safe = _exitToken[tokenId];
         (address t0, address t1) = _poolTokens(target);
+        _limitsHold(g.pool); // a breach in the pool it sits in is the check's to confirm, not a move's to erase
         _limitsHold(target);
         // count only what this position returns, never coins that happen to sit on the guard
         uint256 b0 = IERC20(t0).balanceOf(address(this));

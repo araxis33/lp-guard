@@ -424,6 +424,10 @@ contract GuardCompound is GuardCore {
             if (t0 != address(aero) && t1 != address(aero)) {
                 // parked coins go back in on AERO pay: a pair without AERO must keep its price (Codex 26.11)
                 if (_reenterOn[tokenId]) revert BadPricePool();
+                // v2: net exit and moves are measured on that price too (Codex v2 r3)
+                if (user != address(0) && (_netExitBps[tokenId] != 0 || alternates[tokenId].length != 0)) {
+                    revert BadPricePool();
+                }
                 // without a price the AERO cannot be sold: compounding stops, the review pays out again (round 3)
                 delete _compound[tokenId];
             }
@@ -463,10 +467,17 @@ contract GuardCompound is GuardCore {
         IReactBridgeV2(b).bridge{value: msg.value}(
             uint256(keccak256(abi.encode(address(this), ++_bridgeNonce))), timer, amount
         );
-        // the bridge returns what its fee did not need: back to whoever paid it, not into the billable reserve
+        // the bridge returns what its fee did not need: back to whoever paid it, not into the billable reserve;
+        // a payer that refuses ETH leaves it here, in the reserve the owner takes back any time
         uint256 extra = address(this).balance - before;
-        if (extra != 0) _pay(payable(msg.sender), extra);
+        if (extra != 0) {
+            (bool ok,) = payable(msg.sender).call{value: extra}("");
+            if (!ok) emit FeeKept(extra);
+        }
     }
+
+    /// @notice The bridge-fee surplus could not be paid back to its payer and stayed in the reserve.
+    event FeeKept(uint256 amount);
 
     /// @notice The owner takes REACT on this guard (for example brought back by a failed delivery) to their wallet.
     function takeReact() external lock {

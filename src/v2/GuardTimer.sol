@@ -115,6 +115,14 @@ contract GuardTimer is AbstractReactive {
         else try this.poke{gas: POKE_GAS}() {} catch {}
     }
 
+    /// @dev Called by the timer on itself from `_retire`, with its own gas: a cleanup that fails leaves the stop in
+    ///      place (react() ignores every tick once retired).
+    function unsubscribeAll(bool cron) external {
+        if (msg.sender != address(this)) revert NotHub();
+        SYSTEM.unsubscribe(originChainId, guard, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        if (cron) SYSTEM.unsubscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+    }
+
     /// @notice Accepts REACT (the bridge delivers the owner's REACT here) and never reverts, so a delivery is never
     ///         refused: the only thing it does is a gas-capped `poke`, whose failure is ignored.
     receive() external payable override(AbstractPayer, IPayer) {
@@ -161,28 +169,35 @@ contract GuardTimer is AbstractReactive {
         if (retired || !running) return;
         if (log_.chainId != block.chainid || log_.contractAddress != CRON || log_.topic0 != CRON_TOPIC) return;
         uint64 now_ = uint64(block.timestamp);
-        // the review and the check are separate callbacks with their own gas: a review day still checks
-        if (now_ >= lastReview + REVIEW_EVERY) {
-            lastReview = now_;
-            _callback(REVIEW_GAS, "reviewByReactive(address)");
-            emit ReviewRequested(now_);
-        }
+        // separate callbacks with their own gas: a review day still checks, and the check is asked for first
         if (now_ >= lastCheck + checkEvery) {
             lastCheck = now_;
             _callback(CHECK_GAS, "checkByReactive(address)");
             emit CheckRequested(now_);
         }
+        if (now_ >= lastReview + REVIEW_EVERY) {
+            lastReview = now_;
+            _callback(REVIEW_GAS, "reviewByReactive(address)");
+            emit ReviewRequested(now_);
+        }
     }
 
     /// @dev Stops for good and sends the REACT home, keeping `keep` for the bill of the reaction this runs in.
     function _retire(uint256 keep) internal {
+        // the stop itself: committed whatever happens to the steps after it
         retired = true;
-        SYSTEM.unsubscribe(originChainId, guard, RETIRED_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
-        if (running) {
-            running = false;
-            SYSTEM.unsubscribe(block.chainid, CRON, CRON_TOPIC, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
-        }
+        bool cron = running;
+        running = false;
         emit Retired();
+        try this.unsubscribeAll{gas: 150_000}(cron) {} catch {}
+        if (gasleft() > POKE_GAS + 20_000) {
+            try this.sendHomeKeeping{gas: POKE_GAS}(keep) {} catch {}
+        }
+    }
+
+    /// @dev Called by the timer on itself from `_retire`: the return home, with its own gas.
+    function sendHomeKeeping(uint256 keep) external {
+        if (msg.sender != address(this)) revert NotHub();
         _sendHome(keep);
     }
 
