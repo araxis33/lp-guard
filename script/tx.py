@@ -2,8 +2,12 @@
 is larger) and without the key on any command line: it is read from the LIVE_PRIVATE_KEY environment variable.
 
 usage (the creation data or the signed transaction comes on stdin):
+  tx.py addr                                      -> the signer's address (no stdin)
+  tx.py hash                                      -> hash of the signed transaction on stdin
   tx.py est <rpc> <from> <value-wei>              -> gas for the creation, +30%; exit 1 if the node refuses (a dry run)
-  tx.py sign <rpc> <nonce> <gas> <value-wei>      -> line 1: signed transaction, line 2: its hash
+  tx.py sign <rpc> <nonce> <gas> <value-wei> <max-price-wei> <max-fee-wei>
+                                                  -> signed transaction, its hash, its fee ceiling (one per line);
+                                                     refuses over a cap
   tx.py publish <rpc>                             -> sends the signed transaction; "already known" and the like are fine
 """
 import json
@@ -29,8 +33,15 @@ def ok(url, method, params):
     return d['result']
 
 
-cmd, url = sys.argv[1], sys.argv[2]
+cmd = sys.argv[1]
+if cmd == 'addr':  # the signer's address, from the key in the environment (the key never reaches a command line)
+    print(Account.from_key(os.environ['LIVE_PRIVATE_KEY']).address)
+    sys.exit(0)
 body = sys.stdin.read().strip()
+if cmd == 'hash':  # hash of a signed transaction: proves a recorded RAW_ is the TX_ it claims to be
+    print('0x' + keccak(hexstr=body).hex().removeprefix('0x'))
+    sys.exit(0)
+url = sys.argv[2]
 if cmd == 'est':
     d = rpc(url, 'eth_estimateGas', [{'from': sys.argv[3], 'value': hex(int(sys.argv[4])), 'data': body}])
     if 'error' in d or d.get('result') is None:
@@ -39,6 +50,11 @@ if cmd == 'est':
 elif cmd == 'sign':
     chain = int(ok(url, 'eth_chainId', []), 16)
     price = int(ok(url, 'eth_gasPrice', []), 16) * 12 // 10  # legacy pricing: both chains take it; 20% over the quote
+    max_price, max_fee = int(sys.argv[6]), int(sys.argv[7])  # wei per gas, wei for the whole transaction
+    if price > max_price:
+        sys.exit(f'gas price {price} wei is above the cap {max_price}: not signing')
+    if price * int(sys.argv[4]) > max_fee:
+        sys.exit(f'fee up to {price * int(sys.argv[4])} wei is above the cap {max_fee}: not signing')
     tx = {'nonce': int(sys.argv[3]), 'gas': int(sys.argv[4]), 'value': int(sys.argv[5]), 'data': body,
           'gasPrice': price, 'chainId': chain}
     s = Account.sign_transaction(tx, os.environ['LIVE_PRIVATE_KEY'])
@@ -46,6 +62,7 @@ elif cmd == 'sign':
     raw = raw if raw.startswith('0x') else '0x' + raw
     print(raw)
     print('0x' + keccak(hexstr=raw).hex().removeprefix('0x'))
+    print(price * tx['gas'])  # the most this transaction can cost in execution gas
 elif cmd == 'publish':
     d = rpc(url, 'eth_sendRawTransaction', [body])
     m = str(d.get('error', {}).get('message', '')) if 'error' in d else ''

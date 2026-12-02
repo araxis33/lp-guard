@@ -47,14 +47,27 @@ HUB_LEAST=1               # REACT the hub must hold, with no debt, before door 1
 BASE_NEED=0.00025         # ETH on Base before the first Base deploy (rehearsal used 0.000119 + L1 fees)
 REACT_GAS=1               # REACT for the hub's deploy gas on top of the seed
 
-# a rehearsal (local fork RPC) and a mainnet run never share a state file: a fork keeps the chain id, so its
-# records would otherwise look like mainnet deploys
-case "$BASE_RPC$REACT_RPC" in
-  *localhost*|*127.0.0.1*) case "$STATE" in *rehearse*) ;; *) echo "local RPC: use a state file named *rehearse*"; exit 1 ;; esac ;;
-  *) case "$STATE" in *rehearse*) echo "mainnet RPC with a rehearsal state file: refusing"; exit 1 ;; esac ;;
-esac
+# Fee caps, checked before anything is signed: wei per gas, wei per transaction (gas limit x price), wei for the run
+BASE_MAX_PRICE=0.05gwei; BASE_MAX_FEE=0.0002ether; BASE_MAX_TOTAL=0.0006ether    # today: 0.0072 gwei, ~0.00014 ETH total
+REACT_MAX_PRICE=300gwei; REACT_MAX_FEE=1ether;    REACT_MAX_TOTAL=1ether         # today: 120 gwei, ~0.22 REACT
+
+# Rehearsal is an explicit mode. Mainnet runs only on the two public endpoints above, with a mainnet state file;
+# any other endpoint (a fork, a proxy) needs REHEARSE=1 and a *rehearse* state file. A fork keeps the chain id,
+# so its records must never meet mainnet's. Forks quote ~1 gwei on Base, so a rehearsal lifts the caps.
+if [ "${REHEARSE:-}" = 1 ]; then
+  case "$STATE" in *rehearse*) ;; *) echo "REHEARSE=1 needs a state file named *rehearse*"; exit 1 ;; esac
+  BASE_MAX_PRICE=5gwei; BASE_MAX_FEE=0.05ether; BASE_MAX_TOTAL=0.2ether
+else
+  [ "$BASE_RPC" = https://mainnet.base.org ] && [ "$REACT_RPC" = https://mainnet-rpc.rnk.dev/ ] \
+    || { echo "not the public mainnet endpoints: a rehearsal needs REHEARSE=1"; exit 1; }
+  case "$STATE" in *rehearse*) echo "mainnet run with a rehearsal state file: refusing"; exit 1 ;; esac
+fi
 touch "$STATE"; . "./$STATE"
-save() { echo "$1=$2" >> "$STATE"; }
+# every journal write is checked; a failed write stops the run before anything is sent (exit works even where a
+# caller sits on the left of ||, which switches errexit off)
+save() { printf '%s=%s\n' "$1" "$2" >> "$STATE" || { echo "cannot write $STATE: stopping before anything else is sent"; exit 1; }; }
+# several fields as ONE append: a record is either whole or (cut mid-write) fails its own checks on the next run
+save_all() { printf '%s\n' "$@" >> "$STATE" || { echo "cannot write $STATE: stopping before anything else is sent"; exit 1; }; }
 # a failed read stops the script; only the subcommand is named (never the arguments: no key can reach a log)
 read_() { local v; v=$(cast "$@" 2>/dev/null) || { echo "read failed: cast $1" >&2; exit 1; }
   [ -n "$v" ] || { echo "read failed: cast $1 returned nothing" >&2; exit 1; }; echo "$v"; }
@@ -72,7 +85,7 @@ BASE_ID=$(read_ chain-id --rpc-url "$BASE_RPC"); REACT_ID=$(read_ chain-id --rpc
 [ "$BASE_ID" = 8453 ] && [ "$REACT_ID" = 1597 ] || { echo "expected Base 8453 and Reactive 1597, got $BASE_ID / $REACT_ID"; exit 1; }
 
 # the key that signs is the wallet every address is predicted from
-SIGNER=$(cast wallet address --private-key "$LIVE_PRIVATE_KEY" 2>/dev/null) || { echo "cannot derive the signer from LIVE_PRIVATE_KEY"; exit 1; }
+SIGNER=$(python -I script/tx.py addr 2>/dev/null | tr -d '\r') && [ -n "$SIGNER" ] || { echo "cannot derive the signer from LIVE_PRIVATE_KEY"; exit 1; }
 [ "$(lc "$SIGNER")" = "$(lc "$LIVE_ADDRESS")" ] || { echo "LIVE_PRIVATE_KEY signs for $SIGNER, not LIVE_ADDRESS $LIVE_ADDRESS"; exit 1; }
 
 # the state file belongs to one signer, these chains, this committed source tree and these constants
@@ -135,6 +148,8 @@ receipt() {
 settle() {
   local label=$1 var=$2 rpc=$3 tx raw pend nonce r st ca fr i
   tx="TX_$var"; raw="RAW_$var"; pend="PEND_$var"; nonce="NONCE_$var"
+  [ -n "${!raw:-}" ] && [ "$(printf %s "${!raw}" | python -I script/tx.py hash | tr -d '\r')" = "${!tx}" ] \
+    || { echo "$label: the recorded transaction does not match its hash (journal cut mid-write?): check $STATE"; exit 1; }
   for i in $(seq 1 60); do
     r=$(receipt "$rpc" "${!tx}")
     if [ "$r" != none ]; then
@@ -167,10 +182,19 @@ create() {
   [ "$sig" = "c()" ] || data="$code$(read_ abi-encode "$sig" "$@" | sed 's/^0x//')"
   pred=$(read_ compute-address "$SIGNER" --nonce "$n" | awk '{print $NF}')
   gas=$(est "$rpc" "$val" "$data") || { echo "$label: its constructor would fail now (gas estimate refused): not sending"; exit 1; }
-  { read -r rawtx; read -r h; } < <(printf %s "$data" | python -I script/tx.py sign "$rpc" "$n" "$gas" "$val" 2>/dev/null | tr -d '\r')
-  [ -n "$rawtx" ] && [ -n "$h" ] || { echo "$label: could not sign"; exit 1; }
-  save "NONCE_$var" "$n"; save "PEND_$var" "$pred"; save "RAW_$var" "$rawtx"; save "TX_$var" "$h"
-  eval "NONCE_$var=$n; PEND_$var=$pred; RAW_$var=$rawtx; TX_$var=$h"
+  # caps for this chain: price, one transaction, and what is left of the run's total (fees signed so far count in full)
+  local c maxp maxf tot spent left
+  if [ "$rpc" = "$BASE_RPC" ]; then c=BASE; maxp=$BASE_MAX_PRICE; maxf=$BASE_MAX_FEE; tot=$BASE_MAX_TOTAL
+  else c=REACT; maxp=$REACT_MAX_PRICE; maxf=$REACT_MAX_FEE; tot=$REACT_MAX_TOTAL; fi
+  spent="SPENT_$c"; spent=${!spent:-0}
+  left=$(python -I -c "import sys; print(max(0, min(int(sys.argv[1]), int(sys.argv[2]) - int(sys.argv[3]))))" "$(wei "$maxf")" "$(wei "$tot")" "$spent" | tr -d '\r')
+  local fee
+  { read -r rawtx; read -r h; read -r fee; } < <(printf %s "$data" | python -I script/tx.py sign "$rpc" "$n" "$gas" "$val" "$(cast to-unit "$maxp" wei)" "$left" | tr -d '\r')
+  [ -n "$rawtx" ] && [ -n "$h" ] && [ -n "$fee" ] || { echo "$label: not signed (see above)"; exit 1; }
+  spent=$((spent + fee))
+  # one append, the hash last: a record cut mid-write has no TX_ (nothing was sent) or a RAW_ that fails its hash
+  save_all "SPENT_$c=$spent" "NONCE_$var=$n" "PEND_$var=$pred" "RAW_$var=$rawtx" "TX_$var=$h"
+  eval "SPENT_$c=$spent; NONCE_$var=$n; PEND_$var=$pred; RAW_$var=$rawtx; TX_$var=$h"
   settle "$label" "$var" "$rpc"
 }
 # deploy_ <label> <var> <rpc> <nonce|-> ...: resume a recorded deploy, or make it
@@ -182,6 +206,22 @@ deploy_() {
   [ $rc = 0 ] && return 0
   [ "$var" = HUB ] && return $rc   # the hub has a way back (below)
   echo "$1 did not deploy (code $rc): check it, remove its TX_/RAW_/PEND_/NONCE_ lines from $STATE, then rerun"; exit 1
+}
+# final <label> <rpc> <hash>: wait until the block holding that transaction is finalized and still canonical
+# (Base: ~17 min behind the head; Reactive: final at once). A rehearsal fork mines blocks to move its tags.
+final() {
+  local r bn bh fin i
+  for i in $(seq 1 240); do
+    r=$(read_ rpc eth_getTransactionReceipt "$3" --rpc-url "$2")
+    read -r bn bh < <(python -I -c "import json,sys; d=json.loads(sys.argv[1]); print(int(d['blockNumber'],16), d['blockHash']) if d else print('- -')" "$r" | tr -d '\r')
+    [ "$bn" != - ] || { echo "$1: its transaction left the chain (reorganised): rerun"; exit 1; }
+    [ "$(read_ block "$bn" -f hash --rpc-url "$2")" = "$bh" ] || { echo "$1: its block is no longer canonical: rerun"; exit 1; }
+    fin=$(read_ block finalized -f number --rpc-url "$2")
+    [ "$fin" -ge "$bn" ] && { echo "$1: final (block $bn)"; return 0; }
+    [ $i = 1 ] && echo "$1: waiting for block $bn to be final (finalized is at $fin)..."
+    if [ "${REHEARSE:-}" = 1 ]; then cast rpc anvil_mine 0x80 --rpc-url "$2" >/dev/null; else sleep 10; fi
+  done
+  echo "$1: not final after 40 minutes: rerun to keep waiting"; exit 1
 }
 # every recorded deploy is proven again on each run, through its own receipt on this RPC
 recheck() { # recheck <label> <var> <rpc>
@@ -264,6 +304,8 @@ deploy)
       "($PG,$HUB_PRED,$CODEHASH,$WREACT,$BASE_BRIDGE,$KYBER,$(wei "$MIN_CHECK_RESERVE"),$(wei "$MIN_REACT"))"
     verify GuardFactory.sol/GuardFactory.json "$FA" "$BASE_RPC"
     [ "$(lc "$(read_ call "$FA" 'HUB()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$HUB_PRED")" ] || { echo "factory.HUB mismatch"; exit 1; }
+    # the hub on Reactive is bound to this factory for good: send it only once the factory is final on Base
+    [ -n "${HUB:-}" ] || [ -n "${TX_HUB:-}" ] || final "GuardFactory" "$BASE_RPC" "$TX_FA"
     rc=0
     if [ -z "${HUB:-}" ] && [ -z "${TX_HUB:-}" ] && [ "$(quiet "$REACT_RPC")" != "$HUB_NONCE" ]; then rc=3; fi
     if [ $rc = 0 ]; then
@@ -273,9 +315,12 @@ deploy)
     [ $rc = 0 ] && break
     [ $attempt = 1 ] || { echo "the hub failed twice: stopping"; exit 1; }
     echo "the hub's nonce $HUB_NONCE is lost (code $rc): abandoning factory $FA, making the pair again"
-    save FA_DEAD "$FA"
-    for k in FA TX_FA RAW_FA PEND_FA NONCE_FA HUB TX_HUB RAW_HUB PEND_HUB NONCE_HUB HUB_NONCE; do save "$k" ""; eval "$k="; done
+    # one append retires the pair: the old records stay above it in the journal, FA_DEAD names the abandoned factory
+    save_all "FA_DEAD=$FA" FA= TX_FA= RAW_FA= PEND_FA= NONCE_FA= HUB= TX_HUB= RAW_HUB= PEND_HUB= NONCE_HUB= HUB_NONCE=
+    for k in FA TX_FA RAW_FA PEND_FA NONCE_FA HUB TX_HUB RAW_HUB PEND_HUB NONCE_HUB HUB_NONCE; do eval "$k="; done
   done
+  # nothing is called live until both creations are final on their chains
+  final "TimerHub" "$REACT_RPC" "$TX_HUB"; final "GuardFactory" "$BASE_RPC" "$TX_FA"
 
   # ---- 5. both sides agree ----
   verify TimerHub.sol/TimerHub.json "$HUB" "$REACT_RPC"
