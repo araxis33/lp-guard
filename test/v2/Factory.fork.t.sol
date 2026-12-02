@@ -62,8 +62,11 @@ contract MockBridge is IReactBridge {
         react = r;
     }
 
-    function bridge(uint256, address recipient, uint256 amount) external payable {
+    uint256 public lastId;
+
+    function bridge(uint256 uniqueish, address recipient, uint256 amount) external payable {
         require(msg.value >= FEE, "fee");
+        lastId = uniqueish;
         react.transferFrom(msg.sender, address(this), amount);
         lastRecipient = recipient;
         lastAmount = amount;
@@ -232,9 +235,10 @@ contract FactoryForkTest is Test {
         assertEq(bridge.lastRecipient(), g.timer());
         assertEq(bridge.lastAmount(), REACT_OUT);
         assertEq(bridge.lastSender(), address(g));
-        // the caller paid check ETH + swap ETH + the fee ETH; the bridge's excess stayed in the guard's reserve
-        assertEq(user.balance, ethBefore - CHECK_ETH - SWAP_ETH - 0.0001 ether);
-        assertEq(address(g).balance, CHECK_ETH + 0.0001 ether - bridge.FEE());
+        // the caller paid check ETH + swap ETH + the bridge's fee; what the fee did not need came back to them,
+        // not into the guard's billable reserve
+        assertEq(user.balance, ethBefore - CHECK_ETH - SWAP_ETH - bridge.FEE());
+        assertEq(address(g).balance, CHECK_ETH);
         assertEq(address(factory).balance, 0);
         assertEq(IERC20(REACT).balanceOf(address(factory)), 0);
         assertEq(IERC20(REACT).balanceOf(address(g)), 0);
@@ -247,7 +251,9 @@ contract FactoryForkTest is Test {
                 assertEq(address(uint160(uint256(logs[i].topics[1]))), user);
                 assertEq(address(uint160(uint256(logs[i].topics[2]))), address(g));
                 assertEq(address(uint160(uint256(logs[i].topics[3]))), g.timer());
-                assertEq(abi.decode(logs[i].data, (uint32)), 1 hours);
+                (uint32 every, bool gone) = abi.decode(logs[i].data, (uint32, bool));
+                assertEq(every, 1 hours);
+                assertFalse(gone);
                 seen = true;
             }
         }
@@ -313,7 +319,7 @@ contract FactoryForkTest is Test {
         factory.openFor{value: 0.001 ether}(_params(1e18, 0), _funding(1 hours));
         // straight calls into the user's guard
         GuardCore.OpenParams memory p = _params(0, 0);
-        vm.expectRevert(GuardCore.NotOwner.selector);
+        vm.expectRevert(GuardCore.Full.selector); // the user's guard is taken; refused before anything moves
         g.open(p);
         vm.expectRevert(GuardCore.NotGuarded.selector);
         g.initialize(stranger, stranger);
@@ -366,6 +372,9 @@ contract FactoryForkTest is Test {
         vm.mockCall(proxy, abi.encodeWithSignature("debt(address)", address(g)), abi.encode(uint256(0.0001 ether)));
         assertEq(g.freeReserve(), all - 0.0001 ether);
         uint256 before = user.balance;
+        vm.prank(user);
+        vm.expectRevert(); // an exact amount that is not free is refused, never quietly cut
+        g.withdrawReserve(all);
         vm.prank(user);
         g.withdrawReserve(type(uint256).max);
         assertEq(user.balance, before + all - 0.0001 ether);
@@ -544,7 +553,20 @@ contract FactoryForkTest is Test {
         assertEq(uint256(logs[0].topics[0]), hub.GUARD_CREATED());
         assertEq(address(uint160(uint256(logs[0].topics[2]))), address(g));
         assertEq(address(uint160(uint256(logs[0].topics[3]))), hub.timerAddress(address(g)));
-        assertEq(abi.decode(logs[0].data, (uint32)), 1 hours);
+        (uint32 every, bool gone) = abi.decode(logs[0].data, (uint32, bool));
+        assertEq(every, 1 hours);
+        assertFalse(gone);
+        // after the owner withdraws, an announce carries the retirement to the hub (from Base, no Reactive tx)
+        uint256 id = g.reviewList(0);
+        vm.prank(user);
+        g.withdraw(id);
+        _skip(1 hours);
+        vm.recordLogs();
+        vm.prank(user);
+        factory.announce(address(g));
+        logs = vm.getRecordedLogs();
+        (, gone) = abi.decode(logs[0].data, (uint32, bool));
+        assertTrue(gone);
     }
 
     // ---- Codex #6: pools the checks can rely on ----
@@ -586,6 +608,47 @@ contract FactoryForkTest is Test {
         delete p.alternates; // only CL50
         vm.expectRevert(GuardCore.DeadGauge.selector);
         factory.openFor{value: CHECK_ETH + SWAP_ETH + 0.0001 ether}(p, _funding(1 hours));
+        vm.stopPrank();
+    }
+
+    // ---- Codex v2 r2 ----
+
+    function test_ids_twoEqualSendsInOneBlock_differ() public {
+        (IGuardV2T g,) = _openFor(user, 0.1e18, 300e6);
+        deal(REACT, address(g), 40 ether);
+        vm.deal(user, 1 ether);
+        vm.startPrank(user);
+        g.sendToClock{value: 0.00002 ether}(20 ether);
+        uint256 id1 = bridge.lastId();
+        g.sendToClock{value: 0.00002 ether}(20 ether);
+        vm.stopPrank();
+        assertTrue(bridge.lastId() != id1, "same guard, block, amount, recipient: still a new id");
+    }
+
+    function test_occupiedGuard_refusesBeforeMovingAnything() public {
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        // a second NFT of the user's, approved to the guard: refused before the transfer
+        (IGuardV2T g2, uint256 id2) = _openFor(user, 0.05e18, 150e6);
+        vm.startPrank(user);
+        g2.withdraw(id2);
+        INonfungiblePositionManager(NPM).approve(address(g), id2);
+        vm.expectRevert(GuardCore.Full.selector);
+        g.deposit(id2, true, 0);
+        vm.stopPrank();
+        assertEq(INonfungiblePositionManager(NPM).ownerOf(id2), user, "the NFT never moved");
+        assertTrue(id != id2);
+    }
+
+    function test_netExitAndAlternates_needAPriceForAero() public {
+        (IGuardV2T g, uint256 id) = _openFor(user, 0.1e18, 300e6);
+        vm.startPrank(user);
+        g.setPricePool(id, address(0)); // WETH/USDC has no AERO in it
+        vm.expectRevert(GuardCore.BadPricePool.selector);
+        g.setNetExit(id, 10);
+        address[] memory alts = new address[](1);
+        alts[0] = CL100;
+        vm.expectRevert(GuardCore.BadPricePool.selector);
+        g.setAlternates(id, alts);
         vm.stopPrank();
     }
 }

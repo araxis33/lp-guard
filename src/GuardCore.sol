@@ -260,6 +260,8 @@ abstract contract GuardCore is AbstractCallback {
     }
 
     PriceExit internal _px;
+    /// @dev v2: counts this guard's REACT bridge messages, so no two of them share an id (Codex v2 r2).
+    uint256 internal _bridgeNonce;
 
     /// @notice v2: the position left this guard for good; its clock on Reactive stops on this event.
     event Retired(address indexed owner);
@@ -279,6 +281,11 @@ abstract contract GuardCore is AbstractCallback {
     error Retired_();
     error ThinPool();
     error DeadGauge();
+
+    /// @dev v2: the guard holds one position or parked plan; refused before anything is moved (Codex v2 r2).
+    function _slotFree() internal view {
+        if (user != address(0) && _reviewList.length != 0) revert Full();
+    }
 
     /// @dev v1: the caller. v2: `user`, when the call comes from `user` or from the factory acting for `user`.
     function _caller() internal view returns (address) {
@@ -378,6 +385,7 @@ abstract contract GuardCore is AbstractCallback {
         delete _moveVote[tokenId];
         delete moveVoteAt[tokenId];
         _rangeWatch[tokenId].outSince = 0;
+        if (_px.seenAt != 0) _px.seenAt = 0; // a sighting belongs to the position that is gone now
         (,, address t0, address t1,, int24 lower, int24 upper,,,,,) = npm.positions(tokenId);
         (uint256 a0, uint256 a1) = _cashOut(tokenId, g, t0, t1, safe);
         alternates[tokenId].push(g.pool);
@@ -680,13 +688,13 @@ abstract contract GuardCore is AbstractCallback {
     ///      review, and tells the Reactive contract what to watch.
     function _guard(uint256 tokenId, address owner, bool stake, uint32 graceSeconds) internal {
         address pool = _poolOf(tokenId);
-        address gauge;
+        address gauge = stake ? ICLPool(pool).gauge() : address(0);
+        // checked before staking, so a dead or missing gauge says so (Codex v2 r2)
+        if (user != address(0)) _eligible(tokenId, pool, gauge, stake);
         if (stake) {
-            gauge = ICLPool(pool).gauge();
             npm.approve(gauge, tokenId);
             ICLGauge(gauge).deposit(tokenId);
         }
-        if (user != address(0)) _eligible(tokenId, pool, gauge);
         Guarded storage g = _guarded[tokenId];
         g.owner = owner;
         g.gauge = gauge;
@@ -703,9 +711,9 @@ abstract contract GuardCore is AbstractCallback {
     ///      checks can rely on: 30 minutes of price history (the average every decision uses), an activated gauge when
     ///      it is staked, and at most 1/MAX_POOL_SHARE of the pool's liquidity in range. A price sighting of
     ///      the position before never carries over to this one.
-    function _eligible(uint256 tokenId, address pool, address gauge) internal {
+    function _eligible(uint256 tokenId, address pool, address gauge, bool stake) internal {
         _twapTick(pool); // reverts NoPriceHistory
-        if (gauge != address(0) && !IVoter(ICLGauge(gauge).voter()).isActivated(gauge)) revert DeadGauge();
+        if (stake && (gauge == address(0) || !IVoter(ICLGauge(gauge).voter()).isActivated(gauge))) revert DeadGauge();
         (,,,,,,, uint128 liq,,,,) = npm.positions(tokenId);
         if (uint256(liq) * MAX_POOL_SHARE > ICLPool(pool).liquidity()) revert ThinPool();
         if (_px.seenAt != 0) _px.seenAt = 0;

@@ -20,7 +20,8 @@ import {GuardTimer, IReactiveBridge} from "./GuardTimer.sol";
 ///         Anyone can keep it alive by sending REACT (receive) or calling coverDebt().
 contract TimerHub is AbstractReactive {
     /// @dev Factory: GuardCreated(owner indexed, guard indexed, timer indexed, checkEvery)
-    uint256 public constant GUARD_CREATED = uint256(keccak256("GuardCreated(address,address,address,uint32)"));
+    uint256 public constant GUARD_CREATED =
+        uint256(keccak256("GuardCreated(address,address,address,uint32,bool)"));
 
     uint256 public immutable originChainId; // Base
     address public immutable factory; // GuardFactory on Base
@@ -89,9 +90,15 @@ contract TimerHub is AbstractReactive {
         address owner_ = address(uint160(log_.topic1));
         address guard = address(uint160(log_.topic2));
         address expected = address(uint160(log_.topic3));
-        // a log delivered twice, or a guard seen before, deploys nothing
-        if (guard == address(0) || timerOf[guard] != address(0)) return;
-        uint32 every = abi.decode(log_.data, (uint32));
+        if (guard == address(0)) return;
+        (uint32 every, bool gone) = abi.decode(log_.data, (uint32, bool));
+        address known = timerOf[guard];
+        if (known != address(0)) {
+            // the owner's announce from Base: wake the clock, or stop it if the guard retired (never reverts)
+            if (gone) try GuardTimer(payable(known)).hubRetire() {} catch {}
+            else try GuardTimer(payable(known)).poke{gas: 300_000}() {} catch {}
+            return;
+        }
         // the factory and this hub must agree on where the clock is, or the owner's REACT went elsewhere: deploy
         // nothing (the deployment scripts check both sides agree before the factory takes any funds)
         if (timerAddress(guard) != expected) {
@@ -108,7 +115,8 @@ contract TimerHub is AbstractReactive {
         timerOf[guard] = t;
         ++timerCount;
         emit TimerDeployed(guard, t, owner_, every);
-        // starts the clock at once if the owner's REACT has already arrived
-        GuardTimer(payable(t)).initialize(guard, owner_, every); // never reverts on a missing balance
+        // starts the clock at once if the owner's REACT has already arrived; a retired guard's clock starts
+        // stopped and sends home whatever already waited for it
+        GuardTimer(payable(t)).initialize(guard, owner_, every, gone); // never reverts on a missing balance
     }
 }

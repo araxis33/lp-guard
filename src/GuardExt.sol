@@ -34,6 +34,7 @@ contract GuardExt is GuardCore {
     /// @dev Any ETH sent along stays in the guard and pays for the Reactive callback.
     function deposit(uint256 tokenId, bool stake, uint32 graceSeconds) external payable lock {
         if (_parked[tokenId].owner != address(0)) revert IsParked();
+        _slotFree();
         address who = _caller();
         npm.transferFrom(who, address(this), tokenId);
         // fees the NFT earned before go to the owner, not stuck here when the gauge collects them (Codex 28.11)
@@ -73,6 +74,7 @@ contract GuardExt is GuardCore {
     /// @dev Any ETH sent along stays in the guard and pays for the Reactive callback.
     function open(OpenParams calldata p) external payable lock returns (uint256 tokenId) {
         if (address(this) == self) revert NotGuarded();
+        _slotFree();
         if (p.halfWidth == 0) revert BadWidth();
         if (p.maxLossBps >= 10_000) revert BadLimit();
         if (p.alternates.length > MAX_ALTERNATES) revert TooManyAlternates();
@@ -123,7 +125,7 @@ contract GuardExt is GuardCore {
     ///      v2: never while the price is past the owner's price-exit limits (that exit is for good).
     function enterParked(uint256 id, address pool) external {
         if (msg.sender != address(this)) revert NotOwner();
-        if (_pastLimits(pool)) revert Pushed();
+        _limitsHold(pool);
         Park memory k = _parked[id];
         address[] memory all = alternates[id];
         address via = _pricePool[id];
@@ -136,6 +138,7 @@ contract GuardExt is GuardCore {
         uint256 b0 = IERC20(k.token0).balanceOf(address(this)) - k.bal0;
         uint256 b1 = IERC20(k.token1).balanceOf(address(this)) - k.bal1;
         uint256 newId = _enter(k.owner, pool, k.half, k.token0, k.token1, b0, b1, 0, 0, k.stake, k.maxLossBps, grace);
+        _limitsHold(pool); // its own swap must not have carried the price past them
         _settle(newId, all, pool, via, true, netExit);
         _exitToken[newId] = safe;
         _carryCompound(id, newId, k.owner);
@@ -155,13 +158,14 @@ contract GuardExt is GuardCore {
         }
     }
 
-    /// @dev True when the owner's price exit is on and the pool's average or current price is past a limit.
-    function _pastLimits(address pool) internal view returns (bool) {
+    /// @dev v2: new exposure (going back in, moving) only while the owner's price exit stands clear: no first
+    ///      sighting waiting for its confirmation, and neither the average nor the current price past a limit.
+    function _limitsHold(address pool) internal view {
         PriceExit memory x = _px;
-        if (!x.on) return false;
+        if (!x.on) return;
         int24 avg = _twapTick(pool);
         (, int24 spot,,,,) = ICLPool(pool).slot0();
-        return avg <= x.below || avg >= x.above || spot <= x.below || spot >= x.above;
+        if (x.seenAt != 0 || avg <= x.below || avg >= x.above || spot <= x.below || spot >= x.above) revert Pushed();
     }
 
     /// @dev Closes the position into the guard and opens one of the same width around the price in
@@ -175,6 +179,7 @@ contract GuardExt is GuardCore {
         bool re = _reenterOn[tokenId];
         address safe = _exitToken[tokenId];
         (address t0, address t1) = _poolTokens(target);
+        _limitsHold(target);
         // count only what this position returns, never coins that happen to sit on the guard
         uint256 b0 = IERC20(t0).balanceOf(address(this));
         uint256 b1 = IERC20(t1).balanceOf(address(this));
@@ -182,6 +187,7 @@ contract GuardExt is GuardCore {
         _close(tokenId, g, address(this));
         // a position that left its range holds one token: the entry swaps half of it first (Codex 26.11)
         uint256 newId = _enter(g.owner, target, half, t0, t1, b0, b1, 0, 0, true, maxLoss, grace);
+        _limitsHold(target);
         _netExitBps[newId] = netExit;
         _pricePool[newId] = via;
         _reenterOn[newId] = re;

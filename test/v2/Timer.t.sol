@@ -105,6 +105,14 @@ contract TimerTest is Test {
     }
 
     function _created(address g, address o, address expected, uint32 every) internal returns (uint256 gasUsed) {
+        return _announced(g, o, expected, every, false);
+    }
+
+    /// GuardCreated as the factory emits it: on creation (gone = false) or on the owner's announce.
+    function _announced(address g, address o, address expected, uint32 every, bool gone)
+        internal
+        returns (uint256 gasUsed)
+    {
         IReactive.LogRecord memory l;
         l.chainId = BASE;
         l.contractAddress = factory;
@@ -112,7 +120,7 @@ contract TimerTest is Test {
         l.topic1 = uint256(uint160(o));
         l.topic2 = uint256(uint160(g));
         l.topic3 = uint256(uint160(expected));
-        l.data = abi.encode(every);
+        l.data = abi.encode(every, gone);
         vm.prank(SYSTEM);
         uint256 g0 = gasleft();
         hub.react(l);
@@ -204,7 +212,7 @@ contract TimerTest is Test {
         l.contractAddress = makeAddr("fakeFactory");
         l.topic0 = hub.GUARD_CREATED();
         l.topic2 = uint256(uint160(makeAddr("g2")));
-        l.data = abi.encode(uint32(1 hours));
+        l.data = abi.encode(uint32(1 hours), false);
         vm.prank(SYSTEM);
         hub.react(l);
         assertEq(hub.timerCount(), 1);
@@ -218,10 +226,10 @@ contract TimerTest is Test {
         _created(guard, owner, predicted, 1 hours);
         GuardTimer t = GuardTimer(payable(predicted));
         vm.expectRevert(GuardTimer.NotHub.selector);
-        t.initialize(makeAddr("x"), makeAddr("y"), 1);
+        t.initialize(makeAddr("x"), makeAddr("y"), 1, false);
         vm.prank(address(hub));
         vm.expectRevert(GuardTimer.Done.selector);
-        t.initialize(makeAddr("x"), makeAddr("y"), 1);
+        t.initialize(makeAddr("x"), makeAddr("y"), 1, false);
         GuardTimer impl = GuardTimer(payable(hub.implementation()));
         vm.deal(address(impl), 1 ether);
         impl.poke(); // the implementation never sends anything anywhere
@@ -371,5 +379,66 @@ contract TimerTest is Test {
         assertTrue(ok);
         assertEq(sys.debt(address(hub)), 0);
         assertEq(address(hub).balance, 0.8 ether);
+    }
+
+    // ---- Codex v2 r2: the owner reaches the clock from Base; message ids never repeat ----
+
+    function test_announceOfARetiredGuard_withNoClockYet_deploysItStopped_andSendsTheReactHome() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 7 ether); // REACT delivered, but the hub missed the creation, then the owner withdrew
+        uint256 used = _announced(guard, owner, predicted, 1 hours, true);
+        console.log("hub react (deploy stopped + send home) gas:", used);
+        assertLt(used, 900_000);
+        GuardTimer t = GuardTimer(payable(predicted));
+        assertTrue(t.retired());
+        assertFalse(t.running());
+        assertEq(br.lastRecipient(), owner);
+        assertEq(br.total(), 7 ether, "all of it home, no fee to the hub");
+    }
+
+    function test_announceOfARetiredGuard_stopsAClockThatMissedRetired() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        assertTrue(t.running());
+        uint256 used = _announced(guard, owner, predicted, 1 hours, true);
+        console.log("hub react (stop existing clock + send home) gas:", used);
+        assertLt(used, 900_000);
+        assertTrue(t.retired());
+        assertFalse(t.running());
+        assertEq(br.total(), 10 ether - REG_FEE, "in the hub's reaction: nothing kept back for a bill");
+        // no more checks
+        uint256 n = sys.reqCount();
+        _skip(1 days);
+        _tick(t);
+        assertEq(sys.reqCount(), n);
+    }
+
+    function test_announceOfAnActiveGuard_wakesAnIdleClock() public {
+        address predicted = hub.timerAddress(guard);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        // a delivery that came with too little gas to start it
+        vm.deal(address(this), 10 ether);
+        (bool ok,) = predicted.call{value: 10 ether, gas: 50_000}("");
+        assertTrue(ok);
+        assertFalse(t.running());
+        _announced(guard, owner, predicted, 1 hours, false);
+        assertTrue(t.running(), "the owner's announce from Base started it");
+        assertEq(hub.timerCount(), 1, "nothing deployed twice");
+    }
+
+    function test_sendHome_everyMessageHasItsOwnId() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        _retiredLog(t, guard);
+        assertEq(t.sent(), 1);
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = predicted.call{value: 1 ether}(""); // same block
+        assertTrue(ok);
+        assertEq(t.sent(), 2, "a second message in the same block gets a new id");
     }
 }

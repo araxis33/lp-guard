@@ -93,15 +93,20 @@ contract GuardCompound is GuardCore {
     }
 
     /// @notice The ETH this guard holds pays its own callbacks on Base. The owner takes any of it back at any
-    ///         time, after what the callback proxy is owed is settled.
+    ///         time, after what the callback proxy is owed is settled (see `freeReserve`).
     function withdrawReserve(uint256 amount) external lock {
         if (address(this) == self) revert NotGuarded();
         if (msg.sender != user || user == address(0)) revert NotOwner();
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
         _coverDebt();
-        uint256 bal = address(this).balance;
-        // asking for more than is left pays out what is left (see GuardExt.freeReserve)
-        _pay(payable(msg.sender), amount < bal ? amount : bal);
+        // type(uint256).max takes everything that is free; any other amount is exact (reverts if not free)
+        if (amount == type(uint256).max) amount = address(this).balance;
+        _pay(payable(msg.sender), amount);
+        emit ReserveWithdrawn(amount, debt);
     }
+
+    /// @notice v2: the owner took `amount` ETH of the reserve back, after `debtPaid` went to the callback proxy.
+    event ReserveWithdrawn(uint256 amount, uint256 debtPaid);
 
     /// @notice The compounding setting of a position and when it last compounded (or was turned on).
     function compoundOf(uint256 tokenId) external view returns (address owner, uint96 minAero, uint64 at) {
@@ -400,6 +405,7 @@ contract GuardCompound is GuardCore {
             (address a0, address a1) = _poolTokens(pools[i]);
             if (a0 != t0 || a1 != t1 || pools[i] == g.pool) revert NotSamePair();
         }
+        if (pools.length != 0) _needsAeroPrice(tokenId, g.pool);
         alternates[tokenId] = pools;
         emit AlternatesSet(tokenId, pools);
     }
@@ -435,6 +441,7 @@ contract GuardCompound is GuardCore {
         Guarded storage g = _guarded[tokenId];
         if (g.owner != msg.sender) revert NotOwner();
         if (bpsPerDay >= 10_000) revert BadLimit();
+        if (bpsPerDay != 0) _needsAeroPrice(tokenId, g.pool);
         _netExitBps[tokenId] = bpsPerDay;
         emit NetExitSet(tokenId, bpsPerDay);
     }
@@ -451,9 +458,14 @@ contract GuardCompound is GuardCore {
         address b = f.BRIDGE();
         if (amount == 0 || IERC20(r).balanceOf(address(this)) < amount + _parkedTotal[r]) revert TooLittleReceived();
         IERC20(r).approve(b, amount);
+        uint256 before = address(this).balance - msg.value;
+        // a fresh id per message: the Reactive side keys deliveries on (id, amount, sender, recipient)
         IReactBridgeV2(b).bridge{value: msg.value}(
-            uint256(keccak256(abi.encode(address(this), block.number, amount))), timer, amount
+            uint256(keccak256(abi.encode(address(this), ++_bridgeNonce))), timer, amount
         );
+        // the bridge returns what its fee did not need: back to whoever paid it, not into the billable reserve
+        uint256 extra = address(this).balance - before;
+        if (extra != 0) _pay(payable(msg.sender), extra);
     }
 
     /// @notice The owner takes REACT on this guard (for example brought back by a failed delivery) to their wallet.
@@ -475,5 +487,13 @@ contract GuardCompound is GuardCore {
     function freeReserve() external view returns (uint256) {
         uint256 d = _SERVICE_PROVIDER.debt(address(this));
         return address(this).balance > d ? address(this).balance - d : 0;
+    }
+
+    /// @dev Pools are compared, and the net rule measured, on AERO pay priced in token1: a pair without AERO
+    ///      needs its price pool first, or the setting could never act (Codex v2 r2).
+    function _needsAeroPrice(uint256 tokenId, address pool) internal view {
+        if (user == address(0)) return; // v1 (live) keeps its behaviour
+        (address t0, address t1) = _poolTokens(pool);
+        if (t0 != address(aero) && t1 != address(aero) && _pricePool[tokenId] == address(0)) revert BadPricePool();
     }
 }

@@ -65,7 +65,10 @@ contract GuardFactory {
     /// @dev ETH that was in the factory before this call (never the caller's); only the rest is refunded.
     uint256 private held;
 
-    event GuardCreated(address indexed owner, address indexed guard, address indexed timer, uint32 checkEvery);
+    /// @notice `retired` is true only when `announce` repeats it for a guard that has retired since.
+    event GuardCreated(
+        address indexed owner, address indexed guard, address indexed timer, uint32 checkEvery, bool retired
+    );
     event ChecksFunded(address indexed guard, address indexed payer, uint256 reactBridged, uint256 reserveAdded);
 
     error Reentrancy();
@@ -196,17 +199,17 @@ contract GuardFactory {
         emit ChecksFunded(guard, msg.sender, bridged, f.checkEth);
     }
 
-    /// @notice The owner repeats their guard's GuardCreated, so the hub on Reactive deploys its clock if it missed
-    ///         the first one (the hub was out of REACT, or the deployment failed). A clock already there is left as
-    ///         it is. At most once per ANNOUNCE_GAP.
+    /// @notice The owner's way to reach their clock on Reactive from Base, at most once per ANNOUNCE_GAP: repeats
+    ///         GuardCreated with the guard's state read here, on Base. The hub deploys a missing clock (already
+    ///         stopped if the guard retired, so the REACT that waited for it goes straight home); an existing clock
+    ///         is woken (debt settled, started once funded) or, for a retired guard, stopped and its REACT sent home.
     function announce(address guard) external {
         address owner = ownerOf[guard];
         if (owner == address(0)) revert NotGuard();
         if (msg.sender != owner) revert NotOwner();
-        if (IGuardV2(guard).retired()) revert IsRetired();
         if (block.timestamp < announcedAt[guard] + ANNOUNCE_GAP) revert TooSoon();
         announcedAt[guard] = uint64(block.timestamp);
-        emit GuardCreated(owner, guard, timerAddress(guard), everyOf[guard]);
+        emit GuardCreated(owner, guard, timerAddress(guard), everyOf[guard], IGuardV2(guard).retired());
     }
 
     // ---- internals ----
@@ -226,7 +229,7 @@ contract GuardFactory {
         announcedAt[guard] = uint64(block.timestamp);
         IGuardV2(guard).initialize(msg.sender, timer);
         _send(guard, f.checkEth);
-        emit GuardCreated(msg.sender, guard, timer, f.checkEvery);
+        emit GuardCreated(msg.sender, guard, timer, f.checkEvery, false);
     }
 
     /// @dev REACT for one guard's clock: bought with `swapEth`, handed to the guard, which bridges it to its clock
