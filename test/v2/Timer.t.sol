@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.29;
+
+import {Test, console} from "forge-std/Test.sol";
+import {GuardTimer, IReactiveBridge} from "../../src/v2/GuardTimer.sol";
+import {TimerHub} from "../../src/v2/TimerHub.sol";
+import {IReactive} from "@reactive/src/interfaces/IReactive.sol";
+import {ISystemContract} from "@reactive/src/interfaces/ISystemContract.sol";
+
+/// Stands in for Reactive's system contract at 0x8888…: records subscriptions and callback requests.
+contract MockSystemV2 {
+    uint256 public subs;
+    uint256 public unsubs;
+    mapping(address => uint256) public debtOf;
+    mapping(address => uint256) public deposited;
+    ISystemContract.CallbackConfiguration_V_1_0[] internal reqs;
+
+    function subscribe(uint256, address, uint256, uint256, uint256, uint256) external {
+        subs++;
+    }
+
+    function unsubscribe(uint256, address, uint256, uint256, uint256, uint256) external {
+        unsubs++;
+    }
+
+    function requestCallbackV_1_0(ISystemContract.CallbackConfiguration_V_1_0 memory cfg) external {
+        reqs.push(cfg);
+    }
+
+    function reqCount() external view returns (uint256) {
+        return reqs.length;
+    }
+
+    function req(uint256 i) external view returns (ISystemContract.CallbackConfiguration_V_1_0 memory) {
+        return reqs[i];
+    }
+
+    function setDebt(address a, uint256 d) external {
+        debtOf[a] = d;
+    }
+
+    function debt(address a) external view returns (uint256) {
+        return debtOf[a];
+    }
+
+    function depositTo(address a) external payable {
+        uint256 d = debtOf[a];
+        debtOf[a] = d > msg.value ? d - msg.value : 0;
+        deposited[a] += msg.value;
+    }
+
+    receive() external payable {}
+}
+
+contract MockReactiveBridge is IReactiveBridge {
+    address public lastRecipient;
+    uint256 public lastAmount;
+    address public lastSender;
+
+    function bridge(uint256, address recipient) external payable {
+        lastRecipient = recipient;
+        lastAmount = msg.value;
+        lastSender = msg.sender;
+    }
+}
+
+contract TimerTest is Test {
+    address constant SYSTEM = 0x8888888888888888888888888888888888888888;
+    address constant CRON = 0x0000000000000000000000000000000000fffFfF;
+    uint256 constant BASE = 8453;
+    uint256 constant CRON1000 = 0xe20b31294d84c3661ddc8f423abb9c70310d0cf172aa2714ead78029b325e3f4;
+    uint256 constant REG_FEE = 0.5 ether;
+    uint256 constant MIN_START = 2 ether;
+
+    address factory = makeAddr("factory");
+    address guard = makeAddr("guard");
+    address owner = makeAddr("owner");
+    MockSystemV2 sys;
+    MockReactiveBridge br;
+    TimerHub hub;
+    uint256 clock = 1_000_000;
+
+    function setUp() public {
+        vm.etch(SYSTEM, address(new MockSystemV2()).code);
+        sys = MockSystemV2(payable(SYSTEM));
+        br = new MockReactiveBridge();
+        vm.chainId(1597);
+        hub = new TimerHub(BASE, factory, REG_FEE, MIN_START, br);
+        vm.warp(clock);
+    }
+
+    function _created(address g, address o, address expected, uint32 every) internal returns (uint256 gasUsed) {
+        IReactive.LogRecord memory l;
+        l.chainId = BASE;
+        l.contractAddress = factory;
+        l.topic0 = hub.GUARD_CREATED();
+        l.topic1 = uint256(uint160(o));
+        l.topic2 = uint256(uint160(g));
+        l.topic3 = uint256(uint160(expected));
+        l.data = abi.encode(every);
+        vm.prank(SYSTEM);
+        uint256 g0 = gasleft();
+        hub.react(l);
+        gasUsed = g0 - gasleft();
+    }
+
+    function _tick(GuardTimer t) internal {
+        IReactive.LogRecord memory l;
+        l.chainId = block.chainid;
+        l.contractAddress = CRON;
+        l.topic0 = CRON1000;
+        vm.prank(SYSTEM);
+        t.react(l);
+    }
+
+    function _retiredLog(GuardTimer t, address from) internal {
+        IReactive.LogRecord memory l;
+        l.chainId = BASE;
+        l.contractAddress = from;
+        l.topic0 = t.RETIRED_TOPIC();
+        vm.prank(SYSTEM);
+        t.react(l);
+    }
+
+    function _skip(uint256 dt) internal {
+        clock += dt;
+        vm.warp(clock);
+    }
+
+    function test_reactBeforeDelivery_deploysAtThePredictedAddress_underTheReactiveCap() public {
+        address predicted = hub.timerAddress(guard);
+        assertEq(predicted.code.length, 0);
+        uint256 used = _created(guard, owner, predicted, 1 hours);
+        console.log("hub react (clone + initialize, no REACT yet) gas:", used);
+        assertLt(used, 900_000);
+        assertEq(hub.timerOf(guard), predicted);
+        GuardTimer t = GuardTimer(payable(predicted));
+        assertEq(t.guard(), guard);
+        assertEq(t.owner(), owner);
+        assertEq(t.checkEvery(), 1 hours);
+        assertFalse(t.running());
+        // the REACT arrives later through the bridge: the delivery starts the clock and pays the hub
+        uint256 subsBefore = sys.subs();
+        vm.deal(address(this), 10 ether);
+        (bool ok,) = predicted.call{value: 10 ether}("");
+        assertTrue(ok);
+        assertTrue(t.running());
+        assertEq(sys.subs(), subsBefore + 2); // Cron + the guard's Retired
+        assertEq(predicted.balance, 10 ether - REG_FEE);
+        assertEq(sys.deposited(address(hub)), REG_FEE); // the hub put the fee straight into its reserve
+    }
+
+    function test_reactAfterDelivery_startsAtOnce_andGasStaysUnderTheCap() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether); // the bridge delivered to the code-less address first
+        uint256 used = _created(guard, owner, predicted, 2 hours);
+        console.log("hub react (clone + initialize + start + fee) gas:", used);
+        assertLt(used, 900_000);
+        GuardTimer t = GuardTimer(payable(predicted));
+        assertTrue(t.running());
+        assertTrue(t.feePaid());
+        assertEq(predicted.balance, 10 ether - REG_FEE);
+    }
+
+    function test_tooLittleReact_doesNotStart_untilTopUp() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, MIN_START); // short of minStart + fee
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        assertFalse(t.running());
+        vm.expectRevert(GuardTimer.NotEnough.selector);
+        t.start();
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = predicted.call{value: 1 ether}("");
+        assertTrue(ok);
+        assertTrue(t.running());
+    }
+
+    function test_duplicateOrForeignLogs_deployNothing() public {
+        address predicted = hub.timerAddress(guard);
+        _created(guard, owner, predicted, 1 hours);
+        _created(guard, makeAddr("attacker"), predicted, 1 minutes); // same guard again
+        assertEq(hub.timerCount(), 1);
+        assertEq(GuardTimer(payable(predicted)).owner(), owner);
+        // a GuardCreated from any contract but the factory
+        IReactive.LogRecord memory l;
+        l.chainId = BASE;
+        l.contractAddress = makeAddr("fakeFactory");
+        l.topic0 = hub.GUARD_CREATED();
+        l.topic2 = uint256(uint160(makeAddr("g2")));
+        l.data = abi.encode(uint32(1 hours));
+        vm.prank(SYSTEM);
+        hub.react(l);
+        assertEq(hub.timerCount(), 1);
+        // only the system may call react
+        vm.expectRevert();
+        hub.react(l);
+    }
+
+    function test_onlyTheHubInitializes_andTheImplementationIsInert() public {
+        address predicted = hub.timerAddress(guard);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        vm.expectRevert(GuardTimer.NotHub.selector);
+        t.initialize(makeAddr("x"), makeAddr("y"), 1);
+        vm.prank(address(hub));
+        vm.expectRevert(GuardTimer.Done.selector);
+        t.initialize(makeAddr("x"), makeAddr("y"), 1);
+        GuardTimer impl = GuardTimer(payable(hub.implementation()));
+        vm.expectRevert(GuardTimer.Done.selector);
+        impl.start();
+    }
+
+    function test_clock_reviewDaily_checksAtTheOwnersPace() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 2 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        uint256 n0 = sys.reqCount();
+        _skip(1 hours);
+        _tick(t);
+        assertEq(sys.reqCount(), n0); // not yet: every 2 hours
+        _skip(1 hours);
+        _tick(t);
+        assertEq(sys.reqCount(), n0 + 1);
+        ISystemContract.CallbackConfiguration_V_1_0 memory r = sys.req(n0);
+        assertEq(r.recipient, guard);
+        assertEq(r.chainId, BASE);
+        assertEq(r.payload, abi.encodeWithSignature("checkByReactive(address)", address(0)));
+        _skip(22 hours);
+        _tick(t);
+        r = sys.req(sys.reqCount() - 1);
+        assertEq(r.payload, abi.encodeWithSignature("reviewByReactive(address)", address(0)));
+    }
+
+    function test_retired_stopsAndReturnsTheRestToTheOwnerOnBase() public {
+        address predicted = hub.timerAddress(guard);
+        vm.deal(predicted, 10 ether);
+        _created(guard, owner, predicted, 1 hours);
+        GuardTimer t = GuardTimer(payable(predicted));
+        _retiredLog(t, makeAddr("notTheGuard")); // ignored
+        assertTrue(t.running());
+        sys.setDebt(predicted, 0.25 ether);
+        uint256 unsubs = sys.unsubs();
+        _retiredLog(t, guard);
+        assertTrue(t.retired());
+        assertFalse(t.running());
+        assertEq(sys.unsubs(), unsubs + 2);
+        assertEq(br.lastRecipient(), owner);
+        assertEq(br.lastSender(), predicted);
+        // balance minus debt minus the margin kept for this reaction's own bill
+        assertEq(br.lastAmount(), 10 ether - REG_FEE - 0.25 ether - MIN_START);
+        // no more callbacks after retiring
+        uint256 n = sys.reqCount();
+        _skip(2 days);
+        _tick(t);
+        assertEq(sys.reqCount(), n);
+    }
+}

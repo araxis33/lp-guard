@@ -18,7 +18,8 @@ interface ILiveGuard {
 /// - Base: the owner takes the parked coins of position 5069066 back from the live guard; a stranger cannot;
 ///   after that there is nothing left to take.
 /// - Reactive: the deployer stops the clock and takes REACT back from the live GuardReactive; a stranger cannot.
-/// Runs on the latest blocks as a live check; LIVE_BLOCK / REACT_BLOCK pin blocks for a repeatable run.
+/// Base runs on the last block before the re-entry of 1 Dec (LIVE_BLOCK overrides); Reactive on the latest
+/// block as a live check (REACT_BLOCK pins it).
 contract LiveExitTest is Test {
     address constant GUARD = 0x6D8515f34F020b5D274B5B08b2322Ae41E0b5E85;
     address constant RX = 0xAC3987961BD8e05b707D984023014Af6F4260bac;
@@ -33,9 +34,10 @@ contract LiveExitTest is Test {
 
     function _base() internal {
         string memory rpc = vm.envOr("BASE_RPC", string("https://base-rpc.publicnode.com"));
-        uint256 b = vm.envOr("LIVE_BLOCK", uint256(0));
-        if (b == 0) vm.createSelectFork(rpc);
-        else vm.createSelectFork(rpc, b);
+        // the coins were parked until 1 Dec 22:25 UTC, when the guard put them back into CL50 by itself
+        // (Reentered 5069066 -> 6003342, tx 0x60cbe002…f7e7, block 64867826): the last block with them parked
+        uint256 b = vm.envOr("LIVE_BLOCK", uint256(64_867_825));
+        vm.createSelectFork(rpc, b);
     }
 
     function _reactive() internal {

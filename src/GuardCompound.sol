@@ -52,6 +52,43 @@ contract GuardCompound is GuardCore {
         emit CompoundSet(tokenId, minAero);
     }
 
+    // ---- v2: one guard per position (a clone made by GuardFactory) ----
+
+    /// @notice Set up a fresh clone once: who it serves and its clock on Reactive. Called by GuardFactory in the
+    ///         same transaction that made the clone; the caller is recorded as the factory.
+    function initialize(address user_, address timer_) external {
+        if (address(this) == self || factory != address(0) || user_ == address(0) || timer_ == address(0)) {
+            revert NotGuarded();
+        }
+        factory = msg.sender;
+        user = user_;
+        timer = timer_;
+    }
+
+    /// @notice Close for good when the price leaves [below, above] (ticks of the pair, token1 per token0; use
+    ///         the int24 bounds to leave one side open), seen at two checks at least 30 minutes apart. Owner only.
+    function setPriceExit(int24 below, int24 above, bool on) external {
+        if (address(this) == self) revert NotGuarded();
+        if (msg.sender != user || user == address(0)) revert NotOwner();
+        if (on && below >= above) revert BadLimit();
+        _px = PriceExit({below: below, above: above, on: on, seenAt: 0});
+        emit PriceExitSet(below, above, on);
+    }
+
+    function priceExit() external view returns (int24 below, int24 above, bool on, uint64 seenAt) {
+        PriceExit memory x = _px;
+        return (x.below, x.above, x.on, x.seenAt);
+    }
+
+    /// @notice The ETH this guard holds pays its own callbacks on Base. The owner takes any of it back at any
+    ///         time, after what the callback proxy is owed is settled.
+    function withdrawReserve(uint256 amount) external {
+        if (address(this) == self) revert NotGuarded();
+        if (msg.sender != user || user == address(0)) revert NotOwner();
+        _coverDebt();
+        _pay(payable(msg.sender), amount);
+    }
+
     /// @notice The compounding setting of a position and when it last compounded (or was turned on).
     function compoundOf(uint256 tokenId) external view returns (address owner, uint96 minAero, uint64 at) {
         Compound memory c = _compound[tokenId];
@@ -287,5 +324,30 @@ contract GuardCompound is GuardCore {
 
     function exitToken(uint256 id) external view returns (address) {
         return _exitToken[id];
+    }
+
+    // ---- v2: moved here from GuardExt (size), unchanged ----
+
+    /// @dev Called by the guard on itself: puts a parked plan's coins into `pool` as a new position with
+    ///      the plan's settings. What the range does not take goes to the owner.
+    function enterParked(uint256 id, address pool) external {
+        if (msg.sender != address(this)) revert NotOwner();
+        Park memory k = _parked[id];
+        address[] memory all = alternates[id];
+        address via = _pricePool[id];
+        uint16 netExit = _netExitBps[id];
+        uint32 grace = _rangeWatch[id].grace;
+        address safe = _exitToken[id];
+        _unpark(id, k);
+        _forget(id);
+        // everything on the guard except this plan's coins
+        uint256 b0 = IERC20(k.token0).balanceOf(address(this)) - k.bal0;
+        uint256 b1 = IERC20(k.token1).balanceOf(address(this)) - k.bal1;
+        uint256 newId = _enter(k.owner, pool, k.half, k.token0, k.token1, b0, b1, 0, 0, k.stake, k.maxLossBps, grace);
+        _settle(newId, all, pool, via, true, netExit);
+        _exitToken[newId] = safe;
+        _sendNew(k.token0, k.owner, b0);
+        _sendNew(k.token1, k.owner, b1);
+        emit Reentered(id, newId, pool);
     }
 }

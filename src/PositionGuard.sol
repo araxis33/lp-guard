@@ -12,7 +12,7 @@ interface IExtSelf {
     function compoundStep(uint256 tokenId) external;
 }
 
-/// @dev GuardExt's entry for owners; with enterParked and moveExec, the only selectors routed to `ext`.
+/// @dev GuardExt's entry for owners; with moveExec, the only selectors routed to `ext` (v2: enterParked runs in ext2).
 interface IExt {
     function open(GuardCore.OpenParams calldata p) external payable returns (uint256 tokenId);
 }
@@ -48,15 +48,14 @@ contract PositionGuard is GuardCore {
     ) GuardCore(npm_, aero_, callbackProxy_, reactive_, sugar_, meter_) {
         ext = ext_;
         ext2 = ext2_;
+        // v2: this contract is the clone template; it can never be initialized itself
+        factory = address(1);
     }
 
     /// @notice Everything else (owner functions and views) runs in GuardExt on this contract's state.
     fallback() external payable {
         bytes4 sig = msg.sig;
-        address e = sig == IExt.open.selector || sig == IExtSelf.enterParked.selector
-            || sig == IExtSelf.moveExec.selector
-            ? ext
-            : ext2;
+        address e = sig == IExt.open.selector || sig == IExtSelf.moveExec.selector ? ext : ext2;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
             calldatacopy(ptr, 0, calldatasize())
@@ -77,7 +76,8 @@ contract PositionGuard is GuardCore {
 
     /// @notice The daily review of every guarded position, asked for by the Reactive contract's
     ///         timer. A position whose pool has no price history yet is skipped, not closed.
-    function reviewByReactive(address sender_) external lock onlyServiceProvider onlyCallbackSender(sender_) {
+    function reviewByReactive(address sender_) external lock onlyServiceProvider {
+        _onlyClock(sender_);
         uint256 len = _reviewList.length;
         if (len == 0) return;
         uint256 n = len < MAX_REVIEW ? len : MAX_REVIEW;
@@ -96,6 +96,7 @@ contract PositionGuard is GuardCore {
         }
         // Next run starts at the first position this one did not reach, so every position gets its turn.
         reviewCursor = start + done;
+        _maybeRetire();
     }
 
     /// @dev Called by the guard on itself so one failing position cannot stop the others.
@@ -108,7 +109,8 @@ contract PositionGuard is GuardCore {
     ///         each position's pool, and closes a position whose pool's 30-minute average price has
     ///         stayed outside its range for its grace period. Snapshots make `netPerDay` measurable
     ///         within hours of a deposit instead of days.
-    function checkByReactive(address sender_) external lock onlyServiceProvider onlyCallbackSender(sender_) {
+    function checkByReactive(address sender_) external lock onlyServiceProvider {
+        _onlyClock(sender_);
         uint256 len = _reviewList.length;
         if (len == 0) return;
         uint256 n = len < MAX_CHECK ? len : MAX_CHECK;
@@ -127,6 +129,7 @@ contract PositionGuard is GuardCore {
         }
         // the next check starts at the first position this one did not reach
         checkCursor = start + done;
+        _maybeRetire();
     }
 
     /// @dev Called by the guard on itself so one failing position cannot stop the others.
@@ -135,7 +138,7 @@ contract PositionGuard is GuardCore {
         Guarded memory g = _guarded[tokenId];
         if (g.owner != address(0)) {
             _snap(g.pool);
-            if (_rangeStep(tokenId, g)) return; // closed
+            if (_priceStep(tokenId, g) || _rangeStep(tokenId, g)) return; // closed
         }
         // alternates of a position, or every pool of a parked plan
         address[] storage alts = alternates[tokenId];
@@ -149,6 +152,31 @@ contract PositionGuard is GuardCore {
                 emit CompoundFailed(tokenId);
             }
         }
+    }
+
+    /// @dev v2 price exit: closes for good (to the exit token, then to the owner) once the 30-minute average
+    ///      and the current price are both past a limit at two checks at least 30 minutes apart, and the
+    ///      current price is within MAX_SPOT_DEVIATION of the average (not being pushed). True if closed.
+    function _priceStep(uint256 tokenId, Guarded memory g) internal returns (bool) {
+        PriceExit memory x = _px;
+        if (!x.on) return false;
+        int24 avg = _twapTick(g.pool);
+        (, int24 spot,,,,) = ICLPool(g.pool).slot0();
+        bool past = (avg <= x.below && spot <= x.below) || (avg >= x.above && spot >= x.above);
+        if (!past) {
+            if (x.seenAt != 0) _px.seenAt = 0;
+            return false;
+        }
+        if (x.seenAt == 0) {
+            _px.seenAt = uint64(block.timestamp);
+            return false;
+        }
+        int24 gap = spot > avg ? spot - avg : avg - spot;
+        if (block.timestamp < x.seenAt + TWAP_WINDOW || gap > MAX_SPOT_DEVIATION) return false;
+        _px.seenAt = 0;
+        emit PriceExitDue(tokenId, avg);
+        _closeOut(tokenId, g);
+        return true;
     }
 
     /// @dev Updates the out-of-range clock of a position and closes it when the grace period is over
@@ -272,11 +300,12 @@ contract PositionGuard is GuardCore {
     /// @dev Any ETH sent along stays in the guard and pays for the Reactive callback.
     function deposit(uint256 tokenId, bool stake, uint32 graceSeconds) external payable lock {
         if (_parked[tokenId].owner != address(0)) revert IsParked();
-        npm.transferFrom(msg.sender, address(this), tokenId);
+        address who = _caller();
+        npm.transferFrom(who, address(this), tokenId);
         // fees the NFT earned before go to the owner, not stuck here when the gauge collects them (Codex 28.11)
         npm.collect(
             INonfungiblePositionManager.CollectParams({
-                tokenId: tokenId, recipient: msg.sender, amount0Max: type(uint128).max, amount1Max: type(uint128).max
+                tokenId: tokenId, recipient: who, amount0Max: type(uint128).max, amount1Max: type(uint128).max
             })
         );
         // a compounding setting left from an earlier stay of this NFT does not come back with it
@@ -284,7 +313,7 @@ contract PositionGuard is GuardCore {
         (uint160 sqrtP,,,,,) = ICLPool(_poolOf(tokenId)).slot0();
         (uint256 a0, uint256 a1) = sugar.principal(address(npm), tokenId, sqrtP);
         _record(tokenId, 0, a0, a1);
-        _guard(tokenId, msg.sender, stake, graceSeconds);
+        _guard(tokenId, who, stake, graceSeconds);
     }
 
     /// @notice Keep (true) or send out (false) the coins when the guard closes this position by itself.
@@ -308,6 +337,7 @@ contract PositionGuard is GuardCore {
         if (k.bal0 > 0 && !IERC20(k.token0).transfer(k.owner, k.bal0)) revert TransferFailed();
         if (k.bal1 > 0 && !IERC20(k.token1).transfer(k.owner, k.bal1)) revert TransferFailed();
         emit Unparked(id, k.owner, k.bal0, k.bal1);
+        _maybeRetire();
     }
 
     /// @notice Take the position back as it is, with any AERO it earned.
@@ -319,6 +349,7 @@ contract PositionGuard is GuardCore {
         _unstake(tokenId, g, g.owner);
         npm.transferFrom(address(this), g.owner, tokenId);
         emit Withdrawn(tokenId, g.owner);
+        _maybeRetire();
     }
 
     /// @notice Set how far behind simply holding the position may fall before the daily review
@@ -390,6 +421,7 @@ contract PositionGuard is GuardCore {
         if (msg.sender != g.owner) revert NotOwner();
         _swapRoom(tokenId);
         _closeOut(tokenId, g);
+        _maybeRetire();
     }
 
     /// @dev A wallet estimates the least gas a call succeeds with, and a close succeeds without its exit

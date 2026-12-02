@@ -238,6 +238,58 @@ abstract contract GuardCore is AbstractCallback {
     /// @dev The pool the guard is swapping in right now; only it may ask to be paid.
     address internal swapPool;
 
+    // ---- v2: one guard (an EIP-1167 clone) per position, set up by GuardFactory ----
+
+    /// @notice v2: the only owner this guard serves (zero on v1, where anyone may hand in positions).
+    address public user;
+    /// @notice v2: the factory that made this guard; it may open or hand in a position for `user` only.
+    address public factory;
+    /// @notice v2: this guard's own clock on Reactive Network, the only sender its callbacks are taken from.
+    address public timer;
+    /// @notice v2: the position left the guard for good; the clock stops and nothing can come in again.
+    bool public retired;
+    /// @notice v2 (from Revert): close when the 30-minute average price is at or below `below` or at or above
+    ///         `above` (ticks of the pair, token1 per token0) at two checks in a row. One setting per guard: it
+    ///         stays with the position through a move or a re-entry, since every pool of a pair shares its ticks.
+    struct PriceExit {
+        int24 below;
+        int24 above;
+        bool on;
+        uint64 seenAt; // first check that found the price past a limit; 0 = not past
+    }
+
+    PriceExit internal _px;
+
+    /// @notice v2: the position left this guard for good; its clock on Reactive stops on this event.
+    event Retired(address indexed owner);
+    event PriceExitSet(int24 below, int24 above, bool on);
+    event PriceExitDue(uint256 indexed tokenId, int24 averageTick);
+
+    error Retired_();
+
+    /// @dev v1: the caller. v2: `user`, when the call comes from `user` or from the factory acting for `user`.
+    function _caller() internal view returns (address) {
+        address u = user;
+        if (u == address(0)) return msg.sender;
+        if (retired) revert Retired_();
+        if (msg.sender != u && msg.sender != factory) revert NotOwner();
+        return u;
+    }
+
+    /// @dev v2: once nothing is guarded or parked here any more, tell the clock to stop (once).
+    function _maybeRetire() internal {
+        if (user != address(0) && !retired && _reviewList.length == 0) {
+            retired = true;
+            emit Retired(user);
+        }
+    }
+
+    /// @dev Callbacks: v1 from the immutable sender, v2 only from this guard's own timer.
+    function _onlyClock(address sender_) internal view {
+        if (user == address(0)) _onlyCallbackSender(sender_);
+        else if (sender_ != timer || sender_ == address(0)) revert NotOwner();
+    }
+
     /// @dev Per position (v1.3): put its AERO back into the same position instead of paying it out.
     ///      `owner` is who turned it on: a setting left behind on an NFT id that later comes back under
     ///      another owner does nothing. `min` = least AERO worth one compound; 0 = off.
@@ -650,7 +702,7 @@ abstract contract GuardCore is AbstractCallback {
 
     /// @dev Takes `amount` of `token` from the caller.
     function _pull(address token, uint256 amount) internal {
-        if (amount > 0 && !IERC20(token).transferFrom(msg.sender, address(this), amount)) revert TransferFailed();
+        if (amount > 0 && !IERC20(token).transferFrom(_caller(), address(this), amount)) revert TransferFailed();
     }
 
     /// @dev Claims the position's AERO to `to` and takes the NFT out of the gauge.
