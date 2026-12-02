@@ -12,9 +12,11 @@
 #   4. Reactive: TimerHub for that factory, sent with exactly the predicted nonce.
 #   5. Checks: hub at the predicted address, same timer code hash on both sides, same timer address for a sample guard.
 #   6. The hub owes nothing and holds enough REACT for the first clock; the factory holds the expected addresses.
-# Every deploy saves the address it will land at (signer + nonce) BEFORE broadcasting; a rerun adopts a contract that
-# landed there instead of deploying again. The state file is bound to the signer, the chains, the committed source
-# tree and every constant: change any of them and the script refuses to reuse it.
+# Every deploy is signed first and its transaction hash saved BEFORE broadcasting; a rerun waits for that exact
+# transaction (resending the same bytes) and accepts the contract only through its receipt, never because code sits
+# at an address. Each run proves every recorded deploy again by its receipt. The state file is bound to the signer,
+# the chains, the committed source tree and every constant; rehearsals (local RPC) must use a *rehearse* state file.
+# If the hub's nonce is lost after the factory exists, that factory is abandoned and the pair is made again.
 # Subscriptions: the hub's constructor subscribes to the factory's GuardCreated through the system contract and
 # reverts if that fails, so a hub with code is a subscribed hub. The end-to-end proof is door 1: the guard's clock appears.
 set -euo pipefail
@@ -45,13 +47,20 @@ HUB_LEAST=1               # REACT the hub must hold, with no debt, before door 1
 BASE_NEED=0.00025         # ETH on Base before the first Base deploy (rehearsal used 0.000119 + L1 fees)
 REACT_GAS=1               # REACT for the hub's deploy gas on top of the seed
 
+# a rehearsal (local fork RPC) and a mainnet run never share a state file: a fork keeps the chain id, so its
+# records would otherwise look like mainnet deploys
+case "$BASE_RPC$REACT_RPC" in
+  *localhost*|*127.0.0.1*) case "$STATE" in *rehearse*) ;; *) echo "local RPC: use a state file named *rehearse*"; exit 1 ;; esac ;;
+  *) case "$STATE" in *rehearse*) echo "mainnet RPC with a rehearsal state file: refusing"; exit 1 ;; esac ;;
+esac
 touch "$STATE"; . "./$STATE"
 save() { echo "$1=$2" >> "$STATE"; }
 # a failed read stops the script; only the subcommand is named (never the arguments: no key can reach a log)
 read_() { local v; v=$(cast "$@" 2>/dev/null) || { echo "read failed: cast $1" >&2; exit 1; }
   [ -n "$v" ] || { echo "read failed: cast $1 returned nothing" >&2; exit 1; }; echo "$v"; }
 lc() { echo "$1" | tr 'A-F' 'a-f'; }
-ge() { python -I -c "import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)" "$1" "$2"; }
+wei() { cast to-wei "${1%ether}"; }   # every amount is compared as an integer number of wei, never as a float
+ge() { python -I -c "import sys; sys.exit(0 if int(sys.argv[1]) >= int(sys.argv[2]) else 1)" "$1" "$2"; }
 has_code() { # explicit: an RPC failure stops the script instead of reading as "deployed"
   local c
   c=$(cast code "$1" --rpc-url "$2" 2>/dev/null) || { echo "read failed: code at $1" >&2; exit 1; }
@@ -103,65 +112,119 @@ verify() {
 # imm <addr> <rpc> <getter> <expected>: a constructor value, read back (the code check masks immutables)
 imm() { [ "$(lc "$(read_ call "$1" "$3" --rpc-url "$2" | awk '{print $1}')")" = "$(lc "$4")" ] || { echo "$1 $3 is not $4"; exit 1; }; }
 
-# create <label> <var> <rpc> <nonce it must use, or -> forge-create-args...
+# ---- deploys: every one is a transaction we sign first; its hash is saved BEFORE it is sent ----
+# A deploy counts only when the receipt of THAT transaction (our exact code, arguments, value and nonce, signed by
+# us) says success and names the predicted address. Code merely sitting at an address is never adopted.
+# Creation code passes through stdin to script/tx.py (Windows refuses command lines near 32 KB; ours are bigger),
+# and the key only through the environment.
+# est <rpc> <value-wei> <data>: gas for it, +30% (raw eth_estimateGas: also a dry run; some nodes reject cast estimate)
+est() {
+  local g
+  g=$(printf %s "$3" | python -I script/tx.py est "$1" "$SIGNER" "$2" 2>/dev/null | tr -d '\r') || return 1
+  [ -n "$g" ] || return 1
+  echo "$g"
+}
+# receipt <rpc> <hash>: "status contractAddress from" of a mined transaction, or "none"
+receipt() {
+  local r
+  r=$(read_ rpc eth_getTransactionReceipt "$2" --rpc-url "$1")
+  python -I -c "import json,sys; d=json.loads(sys.argv[1]); print('none' if d is None else d['status']+' '+(d.get('contractAddress') or '-')+' '+d['from'])" "$r" | tr -d '\r'
+}
+# settle <label> <var> <rpc>: wait for the recorded deploy of <var>; resend the same signed bytes while its nonce is free.
+# Returns 0 (deployed, var set), 2 (it reverted: its nonce is spent), 3 (another transaction took its nonce)
+settle() {
+  local label=$1 var=$2 rpc=$3 tx raw pend nonce r st ca fr i
+  tx="TX_$var"; raw="RAW_$var"; pend="PEND_$var"; nonce="NONCE_$var"
+  for i in $(seq 1 60); do
+    r=$(receipt "$rpc" "${!tx}")
+    if [ "$r" != none ]; then
+      read -r st ca fr <<<"$r"
+      [ "$(lc "$fr")" = "$(lc "$SIGNER")" ] || { echo "$label: receipt sender is not the signer"; exit 1; }
+      [ "$st" = "0x1" ] || { echo "$label: transaction ${!tx} reverted"; return 2; }
+      [ "$(lc "$ca")" = "$(lc "${!pend}")" ] || { echo "$label: receipt names $ca, expected ${!pend}"; exit 1; }
+      save "$var" "$ca"; eval "$var=$ca"; echo "$label: $ca (tx ${!tx})"; return 0
+    fi
+    # not mined: if the signer moved past its nonce, some other transaction used it
+    if [ "$(read_ nonce "$SIGNER" --rpc-url "$rpc")" -gt "${!nonce}" ]; then
+      sleep 5; [ "$(receipt "$rpc" "${!tx}")" = none ] || continue   # our receipt can trail the nonce: look again
+      echo "$label: nonce ${!nonce} was used by another transaction"; return 3
+    fi
+    # same bytes again ("already known" is fine); a refusal stops here, the transaction stays recorded for the rerun
+    printf %s "${!raw}" | python -I script/tx.py publish "$rpc" || { echo "$label: rerun to send it again"; exit 1; }
+    sleep 5
+  done
+  echo "$label: not mined after 5 minutes (tx ${!tx}); rerun to keep waiting"; exit 1
+}
+# create <label> <var> <rpc> <nonce it must use, or -> <artifact> <library or -> <value-wei> [constructor args...]
 create() {
-  local label=$1 var=$2 rpc=$3 want=$4; shift 4
-  local pend="PEND_$var" n pred addr
-  # a broadcast of an earlier run that landed: adopt it (only this signer at that nonce could put code there)
-  if [ -n "${!pend:-}" ] && has_code "${!pend}" "$rpc"; then
-    save "$var" "${!pend}"; eval "$var=${!pend}"; echo "$label: ${!pend} (landed in an earlier run, adopted)"; return
-  fi
+  local label=$1 var=$2 rpc=$3 want=$4 art=$5 lib=$6 val=$7; shift 7
+  local n code sig data pred gas rawtx h
   n=$(quiet "$rpc")
   [ "$want" = "-" ] || [ "$n" = "$want" ] || { echo "$label must use nonce $want, the signer is at $n"; exit 1; }
+  { read -r code; read -r sig; } < <(python -I script/initcode.py "out/$art" "$lib" | tr -d '\r')
+  [ -n "$code" ] && [ -n "$sig" ] || { echo "$label: no creation code"; exit 1; }
+  data=$code
+  [ "$sig" = "c()" ] || data="$code$(read_ abi-encode "$sig" "$@" | sed 's/^0x//')"
   pred=$(read_ compute-address "$SIGNER" --nonce "$n" | awk '{print $NF}')
-  save "$pend" "$pred"
-  addr=$(forge create --broadcast --private-key "$LIVE_PRIVATE_KEY" --nonce "$n" --rpc-url "$rpc" "$@" | awk '/Deployed to/{print $3}') || true
-  [ -n "$addr" ] || { echo "$label: no address came back. If it landed, it is at $pred: rerun and it is adopted."; exit 1; }
-  [ "$(lc "$addr")" = "$(lc "$pred")" ] || { echo "$label landed at $addr, expected $pred"; exit 1; }
-  save "$var" "$addr"; eval "$var=$addr"; echo "$label: $addr"
+  gas=$(est "$rpc" "$val" "$data") || { echo "$label: its constructor would fail now (gas estimate refused): not sending"; exit 1; }
+  { read -r rawtx; read -r h; } < <(printf %s "$data" | python -I script/tx.py sign "$rpc" "$n" "$gas" "$val" 2>/dev/null | tr -d '\r')
+  [ -n "$rawtx" ] && [ -n "$h" ] || { echo "$label: could not sign"; exit 1; }
+  save "NONCE_$var" "$n"; save "PEND_$var" "$pred"; save "RAW_$var" "$rawtx"; save "TX_$var" "$h"
+  eval "NONCE_$var=$n; PEND_$var=$pred; RAW_$var=$rawtx; TX_$var=$h"
+  settle "$label" "$var" "$rpc"
+}
+# deploy_ <label> <var> <rpc> <nonce|-> ...: resume a recorded deploy, or make it
+deploy_() {
+  local var=$2 tx="TX_$2" rc=0
+  [ -z "${!var:-}" ] || return 0
+  if [ -n "${!tx:-}" ]; then settle "$1" "$2" "$3" || rc=$?
+  else create "$@" || rc=$?; fi
+  [ $rc = 0 ] && return 0
+  [ "$var" = HUB ] && return $rc   # the hub has a way back (below)
+  echo "$1 did not deploy (code $rc): check it, remove its TX_/RAW_/PEND_/NONCE_ lines from $STATE, then rerun"; exit 1
+}
+# every recorded deploy is proven again on each run, through its own receipt on this RPC
+recheck() { # recheck <label> <var> <rpc>
+  local var=$2 tx="TX_$2" pend="PEND_$2" r st ca fr
+  [ -n "${!var:-}" ] || return 0
+  [ -n "${!tx:-}" ] || { echo "$1: $var recorded without a transaction: refusing"; exit 1; }
+  r=$(receipt "$3" "${!tx}"); [ "$r" != none ] || { echo "$1: its transaction is not on this chain: wrong state file or RPC"; exit 1; }
+  read -r st ca fr <<<"$r"
+  [ "$st" = 0x1 ] && [ "$(lc "$ca")" = "$(lc "${!var}")" ] && [ "$(lc "$ca")" = "$(lc "${!pend}")" ] && [ "$(lc "$fr")" = "$(lc "$SIGNER")" ] \
+    || { echo "$1: receipt does not prove ${!var}"; exit 1; }
 }
 
 case "${1:-status}" in
 deploy)
   forge build >/dev/null || { echo "build failed"; exit 1; }
-  # ---- adopt deploys of an earlier run that landed but were not recorded ----
-  for v in PM MT EX CP PG FA; do
-    pv="PEND_$v"
-    if [ -z "${!v:-}" ] && [ -n "${!pv:-}" ] && has_code "${!pv}" "$BASE_RPC"; then
-      save "$v" "${!pv}"; eval "$v=${!pv}"; echo "$v: ${!pv} (landed in an earlier run, adopted)"
-    fi
-  done
-  if [ -z "${HUB:-}" ] && [ -n "${HUB_NONCE:-}" ]; then
-    HP=$(read_ compute-address "$SIGNER" --nonce "$HUB_NONCE" | awk '{print $NF}')
-    if has_code "$HP" "$REACT_RPC"; then save HUB "$HP"; HUB=$HP; echo "TimerHub (Reactive): $HP (landed in an earlier run, adopted)"; fi
-  fi
+  recheck "PoolMath" PM "$BASE_RPC"; recheck "GuardMeter" MT "$BASE_RPC"; recheck "GuardExt" EX "$BASE_RPC"
+  recheck "GuardCompound" CP "$BASE_RPC"; recheck "PositionGuard" PG "$BASE_RPC"; recheck "GuardFactory" FA "$BASE_RPC"
+  recheck "TimerHub" HUB "$REACT_RPC"
 
-  # ---- 0. money, only for what is still to be sent ----
-  ge "$HUB_VALUE_MAX" "${HUB_VALUE%ether}" || { echo "HUB_VALUE $HUB_VALUE is above the cap of $HUB_VALUE_MAX REACT"; exit 1; }
-  ge "${HUB_VALUE%ether}" "$HUB_LEAST" || { echo "HUB_VALUE $HUB_VALUE is below the $HUB_LEAST REACT the hub must hold"; exit 1; }
+  # ---- 0. money, in wei, only for what is still to be sent ----
+  HUB_WEI=$(wei "$HUB_VALUE")
+  ge "$(wei "$HUB_VALUE_MAX")" "$HUB_WEI" || { echo "HUB_VALUE $HUB_VALUE is above the cap of $HUB_VALUE_MAX"; exit 1; }
+  ge "$HUB_WEI" "$(wei "$HUB_LEAST")" || { echo "HUB_VALUE $HUB_VALUE is below the $HUB_LEAST the hub must hold"; exit 1; }
   if [ -z "${PM:-}" ] || [ -z "${MT:-}" ] || [ -z "${EX:-}" ] || [ -z "${CP:-}" ] || [ -z "${PG:-}" ] || [ -z "${FA:-}" ]; then
-    B=$(read_ balance "$SIGNER" --ether --rpc-url "$BASE_RPC")
-    ge "$B" "$BASE_NEED" || { echo "Base: $B ETH on the deploy wallet, need $BASE_NEED"; exit 1; }
+    B=$(read_ balance "$SIGNER" --rpc-url "$BASE_RPC")
+    ge "$B" "$(wei "$BASE_NEED")" || { echo "Base: $(cast from-wei "$B") ETH on the deploy wallet, need $BASE_NEED"; exit 1; }
   fi
-  if [ -z "${HUB:-}" ]; then
-    RB=$(read_ balance "$SIGNER" --ether --rpc-url "$REACT_RPC")
-    NEED=$(python -I -c "import sys; print(float(sys.argv[1]) + float(sys.argv[2]))" "${HUB_VALUE%ether}" "$REACT_GAS")
-    ge "$RB" "$NEED" || { echo "Reactive: $RB REACT on the deploy wallet, need $NEED (seed + gas)"; exit 1; }
+  if [ -z "${HUB:-}" ] && [ -z "${TX_HUB:-}" ]; then
+    RB=$(read_ balance "$SIGNER" --rpc-url "$REACT_RPC")
+    NEED=$(python -I -c "import sys; print(int(sys.argv[1]) + int(sys.argv[2]))" "$HUB_WEI" "$(wei "$REACT_GAS")" | tr -d '\r')
+    ge "$RB" "$NEED" || { echo "Reactive: $(cast from-wei "$RB") REACT on the deploy wallet, need $(cast from-wei "$NEED") (seed + gas)"; exit 1; }
   fi
 
   # ---- 1. Base modules ----
-  [ -z "${PM:-}" ] && create "PoolMath (Base)" PM "$BASE_RPC" - src/lib/PoolMath.sol:PoolMath
+  deploy_ "PoolMath (Base)" PM "$BASE_RPC" - PoolMath.sol/PoolMath.json - 0
   check_pm "$PM"
-  LINK="src/lib/PoolMath.sol:PoolMath:$PM"
-  [ -z "${MT:-}" ] && create "GuardMeter (Base)" MT "$BASE_RPC" - src/GuardMeter.sol:GuardMeter \
-    --libraries "$LINK" --constructor-args $NPM $AERO $SUGAR
-  [ -z "${EX:-}" ] && create "GuardExt (Base)" EX "$BASE_RPC" - src/GuardExt.sol:GuardExt \
-    --libraries "$LINK" --constructor-args $NPM $AERO $PROXY 0x0000000000000000000000000000000000000000 $SUGAR "$MT"
-  [ -z "${CP:-}" ] && create "GuardCompound (Base)" CP "$BASE_RPC" - src/GuardCompound.sol:GuardCompound \
-    --libraries "$LINK" --constructor-args $NPM $AERO $PROXY 0x0000000000000000000000000000000000000000 $SUGAR "$MT"
-  [ -z "${PG:-}" ] && create "PositionGuard implementation (Base)" PG "$BASE_RPC" - src/PositionGuard.sol:PositionGuard \
-    --libraries "$LINK" \
-    --constructor-args $NPM $AERO $PROXY 0x0000000000000000000000000000000000000000 $SUGAR "$MT" "$EX" "$CP"
+  deploy_ "GuardMeter (Base)" MT "$BASE_RPC" - GuardMeter.sol/GuardMeter.json "$PM" 0 $NPM $AERO $SUGAR
+  deploy_ "GuardExt (Base)" EX "$BASE_RPC" - GuardExt.sol/GuardExt.json "$PM" 0 \
+    $NPM $AERO $PROXY 0x0000000000000000000000000000000000000000 $SUGAR "$MT"
+  deploy_ "GuardCompound (Base)" CP "$BASE_RPC" - GuardCompound.sol/GuardCompound.json "$PM" 0 \
+    $NPM $AERO $PROXY 0x0000000000000000000000000000000000000000 $SUGAR "$MT"
+  deploy_ "PositionGuard implementation (Base)" PG "$BASE_RPC" - PositionGuard.sol/PositionGuard.json "$PM" 0 \
+    $NPM $AERO $PROXY 0x0000000000000000000000000000000000000000 $SUGAR "$MT" "$EX" "$CP"
   verify GuardMeter.sol/GuardMeter.json "$MT" "$BASE_RPC" "$PM"
   verify GuardExt.sol/GuardExt.json "$EX" "$BASE_RPC" "$PM"
   verify GuardCompound.sol/GuardCompound.json "$CP" "$BASE_RPC" "$PM"
@@ -175,60 +238,55 @@ deploy)
   [ "$(lc "$(read_ call "$PG" 'ext2()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$CP")" ] || { echo "guard.ext2 mismatch"; exit 1; }
   [ "$(lc "$(read_ call "$PG" 'meter()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$MT")" ] || { echo "guard.meter mismatch"; exit 1; }
 
-  # ---- 2. predict the hub and its timer implementation on Reactive ----
-  if [ -z "${HUB_NONCE:-}" ]; then
-    HUB_NONCE=$(quiet "$REACT_RPC")
-    save HUB_NONCE "$HUB_NONCE"
-  fi
-  HUB_PRED=$(read_ compute-address "$SIGNER" --nonce "$HUB_NONCE" | awk '{print $NF}')
-  TIMER_IMPL=$(read_ compute-address "$HUB_PRED" --nonce 1 | awk '{print $NF}')
-  CODEHASH=$(read_ keccak "0x3d602d80600a3d3981f3363d3d373d3d3d363d73$(lc "$TIMER_IMPL" | sed 's/^0x//')5af43d82803e903d91602b57fd5bf3")
-  echo "hub will be $HUB_PRED (Reactive nonce $HUB_NONCE), timer implementation $TIMER_IMPL, clone code hash $CODEHASH"
-  # the Reactive nonce must still be free before the factory is tied to it
-  if [ -z "${FA:-}" ] && ! has_code "$HUB_PRED" "$REACT_RPC"; then
-    [ "$(quiet "$REACT_RPC")" = "$HUB_NONCE" ] || { echo "Reactive nonce moved since the prediction and no factory exists yet: start a new state file"; exit 1; }
-  fi
-
-  # ---- 3. factory on Base ----
-  if [ -z "${FA:-}" ]; then
-    FA_NONCE=$(quiet "$BASE_RPC")
-    FA_PRED=$(read_ compute-address "$SIGNER" --nonce "$FA_NONCE" | awk '{print $NF}')
-    # dry run of the hub's constructor with that factory: a constructor that would revert stops us here, before
-    # the factory is committed to the hub's nonce (the factory would otherwise point at a hub that never exists)
-    HUB_CODE=$(python -I -c "import json,sys; print(json.load(open(sys.argv[1]))['bytecode']['object'])" out/TimerHub.sol/TimerHub.json)
-    HUB_ARGS=$(read_ abi-encode 'c(uint256,address,uint256,uint256,address)' 8453 "$FA_PRED" "$(cast to-wei ${REG_FEE%ether})" "$(cast to-wei ${MIN_START%ether})" $REACT_BRIDGE)
-    # raw eth_estimateGas: `cast estimate` sends fields some nodes (and anvil forks of Reactive) reject
-    HUB_WEI=$(cast to-hex "$(cast to-wei ${HUB_VALUE%ether})")
-    cast rpc eth_estimateGas "{\"from\":\"$SIGNER\",\"value\":\"$HUB_WEI\",\"data\":\"${HUB_CODE}${HUB_ARGS#0x}\"}" --rpc-url "$REACT_RPC" >/dev/null 2>&1 \
-      || { echo "the hub's constructor would fail on Reactive now: not deploying the factory"; exit 1; }
-    echo "hub constructor dry run on Reactive: ok (factory $FA_PRED)"
-  fi
-  [ -z "${FA:-}" ] && create "GuardFactory (Base)" FA "$BASE_RPC" "$FA_NONCE" src/v2/GuardFactory.sol:GuardFactory \
-    --constructor-args "($PG,$HUB_PRED,$CODEHASH,$WREACT,$BASE_BRIDGE,$KYBER,$(cast to-wei ${MIN_CHECK_RESERVE%ether}),$(cast to-wei ${MIN_REACT%ether}))"
-  verify GuardFactory.sol/GuardFactory.json "$FA" "$BASE_RPC"
-  [ "$(lc "$(read_ call "$FA" 'HUB()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$HUB_PRED")" ] || { echo "factory.HUB mismatch"; exit 1; }
-
-  # ---- 4. hub on Reactive, at exactly the predicted nonce ----
-  if [ -z "${HUB:-}" ] && has_code "$HUB_PRED" "$REACT_RPC"; then
-    save HUB "$HUB_PRED"; HUB=$HUB_PRED; echo "TimerHub (Reactive): $HUB (landed in an earlier run, adopted)"
-  fi
-  if [ -z "${HUB:-}" ]; then
-    NOW=$(quiet "$REACT_RPC")
-    [ "$NOW" = "$HUB_NONCE" ] || { echo "Reactive nonce moved ($HUB_NONCE -> $NOW) and no hub at $HUB_PRED: this factory can no longer get its hub. The seed was not spent. Start a new state file."; exit 1; }
-    create "TimerHub (Reactive)" HUB "$REACT_RPC" "$HUB_NONCE" src/v2/TimerHub.sol:TimerHub --value "$HUB_VALUE" \
-      --constructor-args 8453 "$FA" "$(cast to-wei ${REG_FEE%ether})" "$(cast to-wei ${MIN_START%ether})" $REACT_BRIDGE
-  fi
+  # ---- 2-4. factory on Base, then its hub on Reactive at the predicted nonce ----
+  # If the hub's nonce is lost (its transaction reverted, or another one took the nonce) the factory points at a hub
+  # that can never exist. That factory is abandoned (recorded as FA_DEAD, nothing else uses it) and the pair is made
+  # again with a fresh nonce: the loss is one factory's Base gas and the reverted hub's gas; a reverted create keeps
+  # no value, so the seed stays with the signer.
+  for attempt in 1 2; do
+    if [ -z "${HUB_NONCE:-}" ]; then HUB_NONCE=$(quiet "$REACT_RPC"); save HUB_NONCE "$HUB_NONCE"; fi
+    HUB_PRED=$(read_ compute-address "$SIGNER" --nonce "$HUB_NONCE" | awk '{print $NF}')
+    TIMER_IMPL=$(read_ compute-address "$HUB_PRED" --nonce 1 | awk '{print $NF}')
+    CODEHASH=$(read_ keccak "0x3d602d80600a3d3981f3363d3d373d3d3d363d73$(lc "$TIMER_IMPL" | sed 's/^0x//')5af43d82803e903d91602b57fd5bf3")
+    echo "hub will be $HUB_PRED (Reactive nonce $HUB_NONCE), timer implementation $TIMER_IMPL, clone code hash $CODEHASH"
+    if [ -z "${FA:-}" ] && [ -z "${TX_FA:-}" ]; then
+      if [ "$(quiet "$REACT_RPC")" != "$HUB_NONCE" ]; then
+        echo "Reactive nonce moved before the factory was made: predicting again"; save HUB_NONCE ""; HUB_NONCE=""; continue
+      fi
+      FA_PRED=$(read_ compute-address "$SIGNER" --nonce "$(quiet "$BASE_RPC")" | awk '{print $NF}')
+      # dry run of the hub's constructor with that factory: one that would revert stops us before the factory exists
+      { read -r HC; read -r HS; } < <(python -I script/initcode.py out/TimerHub.sol/TimerHub.json - | tr -d '\r')
+      est "$REACT_RPC" "$HUB_WEI" "$HC$(read_ abi-encode "$HS" 8453 "$FA_PRED" "$(wei "$REG_FEE")" "$(wei "$MIN_START")" $REACT_BRIDGE | sed 's/^0x//')" >/dev/null \
+        || { echo "the hub's constructor would fail on Reactive now: not deploying the factory"; exit 1; }
+      echo "hub constructor dry run on Reactive: ok (factory $FA_PRED)"
+    fi
+    deploy_ "GuardFactory (Base)" FA "$BASE_RPC" - GuardFactory.sol/GuardFactory.json - 0 \
+      "($PG,$HUB_PRED,$CODEHASH,$WREACT,$BASE_BRIDGE,$KYBER,$(wei "$MIN_CHECK_RESERVE"),$(wei "$MIN_REACT"))"
+    verify GuardFactory.sol/GuardFactory.json "$FA" "$BASE_RPC"
+    [ "$(lc "$(read_ call "$FA" 'HUB()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$HUB_PRED")" ] || { echo "factory.HUB mismatch"; exit 1; }
+    rc=0
+    if [ -z "${HUB:-}" ] && [ -z "${TX_HUB:-}" ] && [ "$(quiet "$REACT_RPC")" != "$HUB_NONCE" ]; then rc=3; fi
+    if [ $rc = 0 ]; then
+      deploy_ "TimerHub (Reactive)" HUB "$REACT_RPC" "$HUB_NONCE" TimerHub.sol/TimerHub.json - "$HUB_WEI" \
+        8453 "$FA" "$(wei "$REG_FEE")" "$(wei "$MIN_START")" $REACT_BRIDGE || rc=$?
+    fi
+    [ $rc = 0 ] && break
+    [ $attempt = 1 ] || { echo "the hub failed twice: stopping"; exit 1; }
+    echo "the hub's nonce $HUB_NONCE is lost (code $rc): abandoning factory $FA, making the pair again"
+    save FA_DEAD "$FA"
+    for k in FA TX_FA RAW_FA PEND_FA NONCE_FA HUB TX_HUB RAW_HUB PEND_HUB NONCE_HUB HUB_NONCE; do save "$k" ""; eval "$k="; done
+  done
 
   # ---- 5. both sides agree ----
   verify TimerHub.sol/TimerHub.json "$HUB" "$REACT_RPC"
   verify GuardTimer.sol/GuardTimer.json "$TIMER_IMPL" "$REACT_RPC"
   imm "$HUB" "$REACT_RPC" 'originChainId()(uint256)' 8453
   imm "$TIMER_IMPL" "$REACT_RPC" 'originChainId()(uint256)' 8453; imm "$TIMER_IMPL" "$REACT_RPC" 'hub()(address)' "$HUB"
-  imm "$TIMER_IMPL" "$REACT_RPC" 'regFee()(uint256)' "$(cast to-wei ${REG_FEE%ether})"
-  imm "$TIMER_IMPL" "$REACT_RPC" 'minStart()(uint256)' "$(cast to-wei ${MIN_START%ether})"
+  imm "$TIMER_IMPL" "$REACT_RPC" 'regFee()(uint256)' "$(wei "$REG_FEE")"
+  imm "$TIMER_IMPL" "$REACT_RPC" 'minStart()(uint256)' "$(wei "$MIN_START")"
   imm "$TIMER_IMPL" "$REACT_RPC" 'bridge()(address)' $REACT_BRIDGE
-  imm "$FA" "$BASE_RPC" 'MIN_CHECK_RESERVE()(uint256)' "$(cast to-wei ${MIN_CHECK_RESERVE%ether})"
-  imm "$FA" "$BASE_RPC" 'MIN_REACT()(uint256)' "$(cast to-wei ${MIN_REACT%ether})"
+  imm "$FA" "$BASE_RPC" 'MIN_CHECK_RESERVE()(uint256)' "$(wei "$MIN_CHECK_RESERVE")"
+  imm "$FA" "$BASE_RPC" 'MIN_REACT()(uint256)' "$(wei "$MIN_REACT")"
   [ "$(lc "$HUB")" = "$(lc "$HUB_PRED")" ] || { echo "hub landed at $HUB, factory expects $HUB_PRED"; exit 1; }
   [ "$(lc "$(read_ call "$HUB" 'implementation()(address)' --rpc-url "$REACT_RPC")")" = "$(lc "$TIMER_IMPL")" ] || { echo "timer implementation mismatch"; exit 1; }
   H1=$(read_ call "$HUB" 'timerCodeHash()(bytes32)' --rpc-url "$REACT_RPC")
@@ -242,8 +300,9 @@ deploy)
 
   # ---- 6. the hub can pay for the first clock; the factory holds what it should ----
   [ "$(read_ call $SYSTEM 'debt(address)(uint256)' "$HUB" --rpc-url "$REACT_RPC" | awk '{print $1}')" = "0" ] || { echo "hub owes Reactive: not ready"; exit 1; }
-  HB=$(read_ balance "$HUB" --ether --rpc-url "$REACT_RPC")
-  ge "$HB" "$HUB_LEAST" || { echo "hub holds $HB REACT, needs at least $HUB_LEAST"; exit 1; }
+  HB=$(read_ balance "$HUB" --rpc-url "$REACT_RPC")
+  ge "$HB" "$(wei "$HUB_LEAST")" || { echo "hub holds $(cast from-wei "$HB") REACT, needs at least $HUB_LEAST"; exit 1; }
+  HB=$(cast from-wei "$HB")
   [ "$(lc "$(read_ call "$FA" 'IMPLEMENTATION()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$PG")" ] || { echo "factory.IMPLEMENTATION mismatch"; exit 1; }
   [ "$(lc "$(read_ call "$FA" 'ROUTER()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$KYBER")" ] || { echo "factory.ROUTER mismatch"; exit 1; }
   [ "$(lc "$(read_ call "$FA" 'REACT()(address)' --rpc-url "$BASE_RPC")")" = "$(lc "$WREACT")" ] || { echo "factory.REACT mismatch"; exit 1; }

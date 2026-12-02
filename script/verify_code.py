@@ -27,11 +27,14 @@ if len(want) != len(got):
     sys.exit(1)
 
 w, g = bytearray.fromhex(want), bytearray.fromhex(got)
-# the trailing CBOR metadata (source hash, compiler version) is not code: its length sits in the last two bytes
-for b in (w, g):
-    n = int.from_bytes(b[-2:], 'big') + 2
-    if n < len(b):
-        b[-n:] = bytes(n)
+# the trailing CBOR metadata (source hash, compiler version) is not code. Its length is read from OUR artifact only
+# (never from the code under test, which could claim its own body is metadata) and the same span is ignored in both.
+n = int.from_bytes(w[-2:], 'big') + 2
+if not 2 < n < len(w) or w[-n] & 0xe0 != 0xa0:  # CBOR map header: the metadata section must start with one
+    print('artifact has no recognisable metadata section')
+    sys.exit(1)
+w[-n:] = bytes(n)
+g[-n:] = bytes(n)
 for refs in (art.get('immutableReferences') or {}).values():
     for r in refs:
         w[r['start']:r['start'] + r['length']] = bytes(r['length'])
