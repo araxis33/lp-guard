@@ -58,7 +58,7 @@ if [ "${REHEARSE:-}" = 1 ]; then
   case "$STATE" in *rehearse*) ;; *) echo "REHEARSE=1 needs a state file named *rehearse*"; exit 1 ;; esac
   # a rehearsal must never reach a real chain: both RPCs on this machine and both answering as anvil forks
   for u in "$BASE_RPC" "$REACT_RPC"; do
-    case "$u" in http://127.0.0.1:*|http://localhost:*) ;; *) echo "REHEARSE=1 with a non-local RPC ($u): refusing"; exit 1 ;; esac
+    [[ "$u" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+/?$ ]] || { echo "REHEARSE=1 with a non-local RPC ($u): refusing"; exit 1; }
     cast rpc anvil_nodeInfo --rpc-url "$u" >/dev/null 2>&1 || { echo "REHEARSE=1: $u is not an anvil fork: refusing"; exit 1; }
   done
   BASE_MAX_PRICE=5gwei; BASE_MAX_FEE=0.05ether; BASE_MAX_TOTAL=0.2ether
