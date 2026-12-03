@@ -398,18 +398,31 @@ window.addEventListener("DOMContentLoaded", () => {
     await refresh();
   }
 
-  async function refresh() {
+  const isBlockNotFound = (error) => /block not found/i.test(error?.message ?? "");
+
+  async function refresh(retry = true) {
     const owner = account;
     const cfg = config;
     if (!owner || !cfg) return;
-    const block = await rpc("eth_blockNumber");
+    const head = BigInt(await rpc("eth_blockNumber"));
+    const block = E.toQuantity(head >= 10n ? head - 10n : 0n);
     const results = await Promise.allSettled([loadGuards(owner, block), loadNFTs(owner, cfg.npm, block)]);
     if (!same(account, owner) || config !== cfg) return;
+    if (retry && results.some((result) =>
+      result.status === "rejected" && isBlockNotFound(result.reason))) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (!same(account, owner) || config !== cfg) return;
+      return refresh(false);
+    }
     if (results[0].status === "rejected") {
       el("guards").textContent = `Guard list unavailable. ${errorText(results[0].reason)}`;
+    } else {
+      el("guards").replaceChildren(results[0].value);
     }
     if (results[1].status === "rejected") {
       el("nft").replaceChildren(new Option("NFT list unavailable. Refresh to retry.", ""));
+    } else {
+      el("nft").replaceChildren(...results[1].value);
     }
     for (const result of results) {
       if (result.status === "rejected") throw result.reason;
@@ -423,7 +436,7 @@ window.addEventListener("DOMContentLoaded", () => {
       const id = await read(npm, npmABI, "tokenOfOwnerByIndex", [owner, index], block);
       options.push(new Option(`Position #${id}`, id.toString()));
     }
-    if (same(account, owner)) el("nft").replaceChildren(...options);
+    return options;
   }
 
   async function loadGuards(owner, block) {
@@ -491,11 +504,12 @@ window.addEventListener("DOMContentLoaded", () => {
           card.append(row);
         }
       } catch (error) {
+        if (isBlockNotFound(error)) throw error;
         card.append(`Guard ${index + 1n} could not be fully read. ${errorText(error)}`);
       }
       fragment.append(card);
     }
-    if (same(account, owner)) el("guards").replaceChildren(fragment);
+    return fragment;
   }
 
   function readFunding(cfg) {
