@@ -2,7 +2,7 @@
 
 LP Guard watches concentrated liquidity positions on Aero Slipstream on Base. Anyone can get their own guard from a factory and their own clock on Reactive. The page has two doors. **Put coins in** (`openFor`) opens and stakes a position. **Protect a position you already have** (`depositFor`) takes an existing Aero Slipstream NFT and stakes it. The ETH you send with either door pays for the guard’s Base callback reserve, buys REACT on Base through KyberSwap, and covers the fee budget for the guard to bridge that REACT to its own clock. No bot, no server, no keys.
 
-**v2 has been live on Base and Reactive mainnet since 3 Dec 2026. Not audited. Use small amounts.** Open the [v2 page](https://araxis33.github.io/lp-guard/v2.html). The [v1.2 page](https://araxis33.github.io/lp-guard/) stays available for the v1.2 guard. The latest mainnet evidence is in [STATUS.md](STATUS.md).
+**v2 has been live on Base and Reactive mainnet since 3 Dec 2026. Not audited. Use small amounts.** Open the [v2 page](https://araxis33.github.io/lp-guard/v2.html) or the [same page on deftools.xyz](https://deftools.xyz/guard.html). The page tags each transaction with Base Builder Code `bc_mrkwu2m0` using an ERC-8021 calldata suffix. The [v1.2 page](https://araxis33.github.io/lp-guard/) stays available for the v1.2 guard. The latest mainnet evidence is in [STATUS.md](STATUS.md).
 
 Built for the Reactive Omni Buildathon, track “Set It and Forget It”.
 
@@ -44,10 +44,11 @@ Both doors used Aero’s WETH/USDC CL50 pool `0x4a7af46bc8abc00048c6c7920a1488da
 | 15:22:54 | The owner approved NFT #6294819 to the predicted door-2 guard. | [NFT approval](https://basescan.org/tx/0xc24b543dce98511181a3f41465182e0477e249bc247b070791d3d730e067660a) |
 | 15:23:06 | **Door 2.** `depositFor` staked the existing NFT. The owner sent 0.00035 ETH: 0.0002 for callbacks, 0.0001 for the swap and 0.00005 for the bridge. The page fetched the quote after approval, and its timestamp was 9 seconds before the block. Base guard `0xBf50AFb599810899f1852C278eE98eF4Bd1077d3` got Reactive clock `0x01fc21f30F7d39Efad6Cf8ee2EB0BeE44adeff14` with 94.20 REACT. | [Deposit and stake](https://basescan.org/tx/0x1a43d3806267a35a72dcdf2a829e2698ab64140bb37d628bdbed58b7d44bbd59) |
 | 16:33:58 | **By the clock.** ETH went up, the 30-minute average left the position’s range (ticks −203350 to −202800), and `WentOut` started the 3-hour grace period. | [Out-of-range check](https://basescan.org/tx/0x592c479181c87e993cec2a34385b284d6cdc07ebce30311d8ac082065959675b) |
+| 19:51:48 | **By the clock.** After the 3-hour grace period, the door-2 guard closed #6294819 in block 65685662. It paid 9.300476 USDC to the owner `0x2ab08a231389fD6c1cb368769aE5Ba3f999209e4` and returned the emptied NFT. Door 2 had no exit token and re-entry was off, so nothing was parked. The guard retired and its clock stopped. | [Automatic close](https://basescan.org/tx/0x418a96ac6fc5b05dbd8be8b3f71b718530d0dd427fcde2f92edd3b58a1d50a6c) |
 
-The Base sender for rows marked **by the clock** is Reactive’s callback proxy `0xCc780DdE33f56f55dE778D42c930959374a4a068`, acting for the guard’s own clock. Nobody signed on Base for those rows.
+For rows marked **by the clock**, Reactive’s Base callback proxy `0xCc780DdE33f56f55dE778D42c930959374a4a068` called the guard on behalf of its clock. For the automatic close, the Reactive relayer `0x15C0041B27d4Cb48160A2Bd209EAB30866411ED9` sent the transaction to that proxy. No user signature was needed for the callbacks.
 
-At 18:20 UTC the door-2 clock’s `lastCheck` was 17:40:10 UTC. It held 94.04 REACT with no debt on Reactive. The guard had 0.000194669533118226 ETH in reserve and no debt at the Base proxy. A v2 automatic close and a v2 daily review are not yet shown on chain.
+At 18:20 UTC the door-2 clock’s `lastCheck` was 17:40:10 UTC. It held 94.04 REACT with no debt on Reactive. The guard had 0.000194669533118226 ETH in reserve and no debt at the Base proxy. A [v2 automatic close](https://basescan.org/tx/0x418a96ac6fc5b05dbd8be8b3f71b718530d0dd427fcde2f92edd3b58a1d50a6c) is shown on chain. A v2 daily review is still not shown on chain because both v2 guards retired before 24 hours.
 
 ## How it works
 
