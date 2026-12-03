@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pool Guard v2</title>
+<meta name="description" content="Open or protect an Aerodrome Slipstream position on Base.">
+<style>
+:root{--bg:#0b0d12;--card:#141821;--line:#232937;--ink:#e8ebf2;--dim:#8a93a6;--blue:#3d7bff;--good:#2fbf71;--bad:#ff5d5d;--warn:#f0b03a}
+@media(prefers-color-scheme:light){:root{--bg:#f5f6f9;--card:#fff;--line:#e3e6ee;--ink:#141821;--dim:#5d6678}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:720px;margin:auto;padding:24px 16px 48px}
+h1{font-size:26px;margin:0 0 4px}
+h2{font-size:16px;margin:0 0 12px}
+p{margin:0 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.wide{grid-column:1/-1}
+label{display:block}
+input,select,button{font:inherit;color:inherit}
+input:not([type=checkbox]),select{display:block;width:100%;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 10px}
+button{background:var(--blue);color:white;border:0;border-radius:8px;padding:10px 14px;cursor:pointer;font-weight:600}
+button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.5;cursor:default}
+.dim{color:var(--dim)}
+.small{font-size:13px}
+.bad{color:var(--bad)}
+a{color:var(--blue)}
+.pos{border-top:1px solid var(--line);padding:12px 0}
+.pos:first-child{border-top:0}
+.status{margin-top:10px;white-space:pre-wrap}
+.wrap{overflow-wrap:anywhere}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+ol,ul{padding-left:20px;margin:8px 0}
+[hidden]{display:none!important}
+</style>
+<script defer src="https://cdn.jsdelivr.net/npm/ethers@6.13.5/dist/ethers.umd.min.js" integrity="sha384-NRAZj94DQk3dgtsOZzVYHbYVV1DFkF5QhL5RRxF0ILZLi6OQ7CsMlun748D42JbO" crossorigin="anonymous"></script>
+</head>
+<body>
+<main>
+  <h1>Pool Guard v2</h1>
+  <p class="dim">Aerodrome Slipstream positions on Base mainnet</p>
+
+  <section class="card">
+    <div class="row">
+      <button id="connect">Connect wallet</button>
+      <button id="refresh" class="ghost" disabled>Refresh</button>
+    </div>
+    <div id="wallet" class="small dim wrap"></div>
+    <div id="status" class="status wrap" role="status" aria-live="polite"></div>
+  </section>
+
+  <div id="doors" hidden>
+    <section class="card">
+      <h2>Open a protected position</h2>
+      <div class="grid">
+        <label class="wide">Pool address
+          <input id="pool" spellcheck="false" autocomplete="off" list="pools">
+          <datalist id="pools">
+            <option value="0x4A7af46bC8aBc00048c6c7920a1488DAF568366c">WETH / USDC · Aero CL50</option>
+          </datalist>
+        </label>
+        <label>WETH <input id="weth" inputmode="decimal" value="0"></label>
+        <label>USDC <input id="usdc" inputmode="decimal" value="0"></label>
+        <label>Half width (tick spacings) <input id="width" inputmode="numeric" value="5"></label>
+        <label>Out-of-range grace (seconds, 0 = off) <input id="open-grace" inputmode="numeric" value="10800"></label>
+        <label>Loss vs. holding (bps, 0 = off) <input id="loss" inputmode="numeric" value="300"></label>
+        <label>Exit token on automatic close
+          <select id="exit">
+            <option value="both">Both pool tokens</option>
+            <option value="USDC">USDC</option>
+            <option value="WETH">WETH</option>
+          </select>
+        </label>
+        <label class="wide"><input id="open-stake" type="checkbox" checked> Stake for AERO</label>
+      </div>
+      <p class="small dim">A custom pool must come from the guard’s Slipstream factory. You can fund it with WETH or USDC if the pool contains that token.</p>
+      <button id="open" type="button">Review open</button>
+    </section>
+
+    <section class="card">
+      <h2>Protect a position you already have</h2>
+      <div class="grid">
+        <label class="wide">Slipstream NFT in your wallet
+          <select id="nft"><option value="">Connect to load NFTs</option></select>
+        </label>
+        <label>Out-of-range grace (seconds, 0 = off) <input id="deposit-grace" inputmode="numeric" value="10800"></label>
+        <label><input id="deposit-stake" type="checkbox" checked> Stake for AERO</label>
+      </div>
+      <button id="deposit" type="button">Review deposit</button>
+    </section>
+
+    <section class="card">
+      <h2>Funding for either door</h2>
+      <div class="grid">
+        <label>Check every
+          <select id="period">
+            <option value="3600">1 hour</option>
+            <option value="7200">2 hours</option>
+            <option value="14400">4 hours</option>
+          </select>
+        </label>
+        <label>Base check reserve (ETH) <input id="check" inputmode="decimal" value="0.0002"></label>
+        <label>ETH to swap for REACT <input id="swap" inputmode="decimal" value="0.0001"></label>
+        <label>Bridge fee budget (ETH) <input id="bridge-fee" inputmode="decimal" value="0.00005"></label>
+      </div>
+      <p id="minimum" class="small dim"></p>
+      <p class="small dim">The total sent is the check reserve, swap amount and bridge fee budget. Base transaction gas is separate. The bridge budget is simulated with the rest of the transaction before funding is sent.</p>
+      <p class="small dim">The whole bridge budget goes to the bridge with the REACT; keep it small.</p>
+    </section>
+  </div>
+
+  <section class="card" id="review" hidden>
+    <h2>Review transaction</h2>
+    <p id="summary" class="status wrap"></p>
+    <div class="row">
+      <button id="submit">Continue in wallet</button>
+      <button id="cancel" class="ghost">Cancel</button>
+    </div>
+    <p id="progress" class="status wrap" role="status"></p>
+  </section>
+
+  <section class="card">
+    <h2>Your guards</h2>
+    <div id="guards" class="wrap">Connect a wallet to see your guards.</div>
+  </section>
+
+  <section class="card" id="activity-card" hidden>
+    <h2>Transactions</h2>
+    <ol id="activity" class="wrap small" aria-live="polite"></ol>
+  </section>
+
+  <section class="card">
+    <h2>Limits</h2>
+    <ul class="small dim">
+      <li>This page uses one operator’s deployment. Each guard serves one position and uses its own Base ETH and Reactive REACT to pay for checks. Checks can stall when funds run low or cross-chain delivery is delayed.</li>
+      <li>Withdraw returns the NFT with its liquidity intact and pays out any AERO collected on unstaking. Retirement signals the Reactive clock to stop and return its remaining REACT. That return depends on cross-chain delivery.</li>
+      <li>Withdraw reserve returns the entered amount of Base ETH after callback debt is settled. Taking reserve from a live guard can leave it short of funds for checks.</li>
+    </ul>
+  </section>
+</main>
+<script>
+window.addEventListener("DOMContentLoaded", () => {
+  "use strict";
+
+  const el = (id) => document.getElementById(id);
+  const E = window.ethers;
+  const wallet = window.ethereum;
+  const BASE = "0x2105";
+  const RPC = "https://mainnet.base.org";
+  const SCAN = "https://basescan.org";
+  const REACTSCAN = "https://reactscan.net";
+  const KYBER_API = "https://aggregator-api.kyberswap.com/base/api/v1";
+  const FACTORY = "0x0d24dfab63977d0604548f49f8b2ff7e9c49d72e";
+  const DEFAULT_POOL = "0x4a7af46bc8abc00048c6c7920a1488daf568366c";
+  const NPM_EXPECTED = "0x4857db576ee0e45f10525ec59527bfd10beec60b";
+  const REACT_EXPECTED = "0xedacc73ae9f73235934f72a43388404e4a2c4a24";
+  const ROUTER_EXPECTED = "0x6131b5fae19ea4f9d964eac0408e4408b66337b5";
+  const NATIVE = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const ZERO = "0x0000000000000000000000000000000000000000";
+  const UINT_MAX = (1n << 256n) - 1n;
+  const SLIPPAGE = 100n;
+  const COINS = [
+    { symbol: "WETH", address: "0x4200000000000000000000000000000000000006", decimals: 18, input: "weth" },
+    { symbol: "USDC", address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6, input: "usdc" }
+  ];
+
+  function status(message, bad = false) {
+    el("status").textContent = message;
+    el("status").classList.toggle("bad", bad);
+  }
+
+  if (!E) {
+    status("The ethers library failed to load. Transactions are disabled. Reload the page to try again.", true);
+    for (const id of ["connect", "open", "deposit", "submit"]) {
+      el(id).disabled = true;
+    }
+    return;
+  }
+
+  const fundingType = "(uint32 checkEvery,uint256 checkEth,uint256 swapEth,bytes swapData,uint256 minReact)";
+  const openType = "(address pool,uint256 amount0,uint256 amount1,uint16 halfWidth,uint256 amount0Min,uint256 amount1Min,bool stake,uint32 graceSeconds,uint16 maxLossBps,address[] alternates,address pricePool,bool reenter,address exitToken)";
+  const factoryABI = new E.Interface([
+    "function IMPLEMENTATION() view returns (address)",
+    "function REACT() view returns (address)",
+    "function ROUTER() view returns (address)",
+    "function MIN_CHECK_RESERVE() view returns (uint256)",
+    "function MIN_REACT() view returns (uint256)",
+    "function guardCount(address) view returns (uint256)",
+    "function guardAddress(address,uint256) view returns (address)",
+    "function timerAddress(address) view returns (address)",
+    "function ownerOf(address) view returns (address)",
+    "function nextGuard(address) view returns (address guard,address timer)",
+    `function openFor(${openType} p,${fundingType} f) payable returns (address guard,uint256 tokenId)`,
+    `function depositFor(uint256 tokenId,bool stake,uint32 graceSeconds,${fundingType} f) payable returns (address guard)`,
+    "event GuardCreated(address indexed owner,address indexed guard,address indexed timer,uint32 checkEvery,bool retired)",
+    ...[
+      "Reentrancy()", "TooLittleEth()", "SwapFailed()", "TooLittleReact(uint256 got)",
+      "TransferFailed()", "BadConfig()", "BadPeriod()", "NotGuard()", "NotOwner()",
+      "TooSoon()", "IsRetired()"
+    ].map((signature) => "error " + signature)
+  ]);
+  const guardABI = new E.Interface([
+    "function npm() view returns (address)",
+    "function retired() view returns (bool)",
+    "function freeReserve() view returns (uint256)",
+    "function reviewCount() view returns (uint256)",
+    "function reviewList(uint256) view returns (uint256)",
+    "function guarded(uint256) view returns ((address owner,address gauge,address pool,uint16 maxLossBps,uint128 entry0,uint128 entry1,uint256 aeroPaid))",
+    "function parked(uint256) view returns ((address owner,uint64 at,address token0,address token1,uint128 bal0,uint128 bal1,int24 half,uint16 maxLossBps,bool stake))",
+    "function rangeWatch(uint256) view returns ((uint32 grace,uint64 outSince))",
+    "function withdraw(uint256 tokenId)",
+    "function withdrawReserve(uint256 amount)",
+    ...[
+      "Full", "Pushed", "IsParked", "NotOwner", "NotGuarded", "UnknownPool", "BadWidth",
+      "BadSplit", "BadSwapPool", "TooLittleReceived", "NotSwapPool", "BadLimit",
+      "NoPriceHistory", "TooManyAlternates", "NotSamePair", "BadPricePool", "Retired_",
+      "ThinPool", "DeadGauge"
+    ].map((name) => `error ${name}()`)
+  ]);
+  const tokenABI = new E.Interface([
+    "function balanceOf(address) view returns (uint256)",
+    "function allowance(address,address) view returns (uint256)",
+    "function approve(address,uint256) returns (bool)",
+    "function decimals() view returns (uint8)"
+  ]);
+  const npmABI = new E.Interface([
+    "function factory() view returns (address)",
+    "function balanceOf(address) view returns (uint256)",
+    "function tokenOfOwnerByIndex(address,uint256) view returns (uint256)",
+    "function ownerOf(uint256) view returns (address)",
+    "function getApproved(uint256) view returns (address)",
+    "function approve(address,uint256)"
+  ]);
+  const poolABI = new E.Interface([
+    "function token0() view returns (address)",
+    "function token1() view returns (address)",
+    "function tickSpacing() view returns (int24)",
+    "function getPool(address,address,int24) view returns (address)"
+  ]);
+
+  let account = null;
+  let config = null;
+  let busy = false;
+  let plan = null;
+  let pendingHash = null;
+
+  const same = (a, b) => typeof a === "string" && typeof b === "string" &&
+    a.toLowerCase() === b.toLowerCase();
+
+  function address(value) {
+    if (!/^0x[0-9a-f]{40}$/i.test(value)) throw new Error("Enter a valid contract address.");
+    return E.getAddress(value.toLowerCase());
+  }
+
+  function integer(value, max = UINT_MAX) {
+    if (!/^\d{1,78}$/.test(value)) throw new Error("Enter a whole number within the supported range.");
+    const result = BigInt(value);
+    if (result > max) throw new Error("A whole number is outside the supported range.");
+    return result;
+  }
+
+  function units(value, decimals, label) {
+    const text = value.trim();
+    if (!/^\d{1,78}(?:\.\d+)?$/.test(text)) throw new Error(`Enter a decimal amount for ${label}.`);
+    const [whole, fraction = ""] = text.split(".");
+    if (fraction.length > decimals) throw new Error(`${label} accepts at most ${decimals} decimal places.`);
+    const result = BigInt(whole) * 10n ** BigInt(decimals) + BigInt(fraction.padEnd(decimals, "0") || "0");
+    if (result >= UINT_MAX) throw new Error(`${label} is outside the supported range.`);
+    return result;
+  }
+
+  function format(value, decimals = 18) {
+    return E.formatUnits(value, decimals).replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1");
+  }
+
+  function errorText(error) {
+    const data = error.data?.data ?? error.data?.result ?? error.data ?? error.error?.data;
+    if (typeof data === "string") {
+      for (const abi of [factoryABI, guardABI]) {
+        try {
+          const decoded = abi.parseError(data);
+          if (decoded) return `${decoded.name}(${decoded.args.map(String).join(", ")})`;
+        } catch { /* Try the other ABI. */ }
+      }
+      if (data !== "0x") return `${error.message || "Execution reverted"} (${data})`;
+    }
+    return error.message || String(error);
+  }
+
+  async function rpc(method, params = []) {
+    const response = await fetch(RPC, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!response.ok) throw new Error(`Base RPC returned HTTP ${response.status}.`);
+    const result = await response.json();
+    if (result.error) throw Object.assign(new Error(result.error.message), result.error);
+    return result.result;
+  }
+
+  async function read(to, abi, name, args = [], block = "latest") {
+    const data = abi.encodeFunctionData(name, args);
+    const result = await rpc("eth_call", [{ to, data }, block]);
+    const decoded = abi.decodeFunctionResult(name, result);
+    return decoded.length === 1 ? decoded[0] : decoded;
+  }
+
+  const factory = (name, args, block) => read(FACTORY, factoryABI, name, args, block);
+
+  function link(text, url) {
+    const a = document.createElement("a");
+    a.textContent = text;
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  }
+
+  function addressLinks(parent, guard, timer) {
+    const line = document.createElement("div");
+    line.className = "small wrap";
+    line.append(
+      link(`Guard ${guard}`, `${SCAN}/address/${guard}`),
+      document.createElement("br"),
+      link(`Timer ${timer}`, `${REACTSCAN}/address/${timer}`)
+    );
+    parent.append(line);
+  }
+
+  async function onBase() {
+    if ((await wallet.request({ method: "eth_chainId" })) === BASE) return;
+    const params = [{ chainId: BASE }];
+    try {
+      await wallet.request({ method: "wallet_switchEthereumChain", params });
+    } catch (error) {
+      if (String(error.code) !== "4902" && String(error.data?.originalError?.code) !== "4902") throw error;
+      await wallet.request({
+        method: "wallet_addEthereumChain",
+        params: [{
+          chainId: BASE, chainName: "Base",
+          nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+          rpcUrls: [RPC], blockExplorerUrls: [SCAN]
+        }]
+      });
+      if ((await wallet.request({ method: "eth_chainId" })) !== BASE) {
+        await wallet.request({ method: "wallet_switchEthereumChain", params });
+      }
+    }
+    if ((await wallet.request({ method: "eth_chainId" })) !== BASE) throw new Error("Switch the wallet to Base.");
+  }
+
+  async function assertWallet(owner) {
+    const selected = (await wallet.request({ method: "eth_accounts" }))[0];
+    const chain = await wallet.request({ method: "eth_chainId" });
+    if (chain !== BASE || !same(selected, owner) || !same(account, owner)) {
+      throw new Error("Wallet account or network changed. Reconnect on Base and review again.");
+    }
+  }
+
+  async function connect() {
+    if (!wallet) throw new Error("No wallet found. Open this page in a browser with an injected wallet.");
+    await wallet.request({ method: "eth_requestAccounts" });
+    await onBase();
+    if ((await rpc("eth_chainId")) !== BASE) throw new Error("The RPC is on the wrong chain.");
+    const owner = (await wallet.request({ method: "eth_accounts" }))[0];
+    if (!owner) throw new Error("Select an account in the wallet.");
+    const [implementation, react, router, minCheck, minReact] = await Promise.all([
+      factory("IMPLEMENTATION"), factory("REACT"), factory("ROUTER"),
+      factory("MIN_CHECK_RESERVE"), factory("MIN_REACT")
+    ]);
+    if (!same(react, REACT_EXPECTED) || !same(router, ROUTER_EXPECTED)) {
+      throw new Error("The factory’s REACT or router differs from the expected Base deployment.");
+    }
+    const npm = await read(implementation, guardABI, "npm");
+    if (!same(npm, NPM_EXPECTED)) throw new Error("The guard uses a different Slipstream position manager.");
+    const [poolFactory, reactDecimals] = await Promise.all([
+      read(npm, npmABI, "factory"), read(react, tokenABI, "decimals")
+    ]);
+    account = address(owner);
+    try {
+      await assertWallet(account);
+    } catch (error) {
+      resetWallet();
+      throw error;
+    }
+    config = { npm, poolFactory, react, router, minCheck, minReact, reactDecimals };
+    const suggested = units("0.0002", 18, "check reserve");
+    el("check").value = format(minCheck > suggested ? minCheck : suggested);
+    el("minimum").textContent = `Factory minimums: ${format(minCheck)} ETH reserve and ${format(minReact, reactDecimals)} REACT bought on Base.`;
+    el("wallet").textContent = account;
+    el("connect").textContent = "Reconnect wallet";
+    el("doors").hidden = false;
+    await refresh();
+  }
+
+  async function refresh() {
+    const owner = account;
+    const cfg = config;
+    if (!owner || !cfg) return;
+    const block = await rpc("eth_blockNumber");
+    const results = await Promise.allSettled([loadGuards(owner, block), loadNFTs(owner, cfg.npm, block)]);
+    if (!same(account, owner) || config !== cfg) return;
+    if (results[0].status === "rejected") {
+      el("guards").textContent = `Guard list unavailable. ${errorText(results[0].reason)}`;
+    }
+    if (results[1].status === "rejected") {
+      el("nft").replaceChildren(new Option("NFT list unavailable. Refresh to retry.", ""));
+    }
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  }
+
+  async function loadNFTs(owner, npm, block) {
+    const count = await read(npm, npmABI, "balanceOf", [owner], block);
+    const options = [new Option(count ? "Select a position" : "No Slipstream NFTs in this wallet", "")];
+    for (let index = 0n; index < count; index++) {
+      const id = await read(npm, npmABI, "tokenOfOwnerByIndex", [owner, index], block);
+      options.push(new Option(`Position #${id}`, id.toString()));
+    }
+    if (same(account, owner)) el("nft").replaceChildren(...options);
+  }
+
+  async function loadGuards(owner, block) {
+    const count = await factory("guardCount", [owner], block);
+    const fragment = document.createDocumentFragment();
+    if (!count) fragment.append("No guards yet.");
+    for (let index = 0n; index < count; index++) {
+      const card = document.createElement("div");
+      card.className = "pos";
+      try {
+        const guard = await factory("guardAddress", [owner, index], block);
+        const [timer, retired, total, free, positions] = await Promise.all([
+          factory("timerAddress", [guard], block),
+          read(guard, guardABI, "retired", [], block),
+          rpc("eth_getBalance", [guard, block]).then(BigInt),
+          read(guard, guardABI, "freeReserve", [], block),
+          read(guard, guardABI, "reviewCount", [], block)
+        ]);
+        addressLinks(card, guard, timer);
+        const title = document.createElement("strong");
+        title.textContent = retired ? "Retired" : "No position recorded";
+        card.append(title);
+        if (positions > 0n) {
+          const id = await read(guard, guardABI, "reviewList", [0n], block);
+          const position = await read(guard, guardABI, "guarded", [id], block);
+          if (same(position.owner, owner)) {
+            const range = await read(guard, guardABI, "rangeWatch", [id], block);
+            const staking = same(position.gauge, ZERO) ? "unstaked" : "staked";
+            title.textContent = `Position #${id} · ${staking}${range.outSince ? " · out of range at last check" : ""}`;
+            const withdraw = document.createElement("button");
+            withdraw.className = "ghost";
+            withdraw.textContent = "Withdraw";
+            withdraw.addEventListener("click", () => run(() => prepareWithdrawal(owner, guard, timer, "withdraw", id)));
+            const row = document.createElement("div");
+            row.className = "row";
+            row.append(withdraw);
+            card.append(row);
+          } else {
+            const parked = await read(guard, guardABI, "parked", [id], block);
+            title.textContent = same(parked.owner, owner) ? `Position #${id} · coins parked` : `Position #${id} · status unavailable`;
+          }
+        }
+        const reserve = document.createElement("p");
+        reserve.className = "small dim";
+        reserve.textContent = `${format(total)} ETH reserve · ${format(free)} ETH available after debt`;
+        card.append(reserve);
+        if (free > 0n) {
+          const row = document.createElement("div");
+          row.className = "row";
+          const label = document.createElement("label");
+          label.textContent = "Reserve amount (ETH)";
+          const input = document.createElement("input");
+          input.inputMode = "decimal";
+          input.value = format(free);
+          label.append(input);
+          const button = document.createElement("button");
+          button.className = "ghost";
+          button.textContent = "Withdraw reserve";
+          button.addEventListener("click", () => run(() => {
+            const value = units(input.value, 18, "reserve amount");
+            if (!value || value > free) throw new Error("Enter a positive amount within the displayed free reserve.");
+            prepareWithdrawal(owner, guard, timer, "withdrawReserve", value);
+          }));
+          row.append(label, button);
+          card.append(row);
+        }
+      } catch (error) {
+        card.append(`Guard ${index + 1n} could not be fully read. ${errorText(error)}`);
+      }
+      fragment.append(card);
+    }
+    if (same(account, owner)) el("guards").replaceChildren(fragment);
+  }
+
+  function readFunding(cfg) {
+    const period = integer(el("period").value, 14400n);
+    if (![3600n, 7200n, 14400n].includes(period)) throw new Error("Choose a supported check interval.");
+    const check = units(el("check").value, 18, "check reserve");
+    const swap = units(el("swap").value, 18, "swap amount");
+    const fee = units(el("bridge-fee").value, 18, "bridge fee budget");
+    const total = check + swap + fee;
+    if (check < cfg.minCheck) throw new Error(`The check reserve must be at least ${format(cfg.minCheck)} ETH.`);
+    if (!swap || total > UINT_MAX) throw new Error("Enter a positive swap amount and a valid ETH total.");
+    return { period, check, swap, fee, total };
+  }
+
+  async function kyber(path, options) {
+    const response = await fetch(KYBER_API + path, {
+      ...options,
+      headers: { "x-client-id": "lp-guard-v2", ...options?.headers },
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!response.ok) throw new Error(`KyberSwap returned HTTP ${response.status}.`);
+    const payload = await response.json();
+    if (payload.code !== 0 || !payload.data) throw new Error("KyberSwap could not build a usable route.");
+    return payload.data;
+  }
+
+  async function quote(cfg, funding) {
+    const query = new URLSearchParams({
+      tokenIn: NATIVE, tokenOut: cfg.react, amountIn: funding.swap.toString(), gasInclude: "true"
+    });
+    const routed = await kyber(`/routes?${query}`);
+    const route = routed.routeSummary;
+    if (!same(routed.routerAddress, cfg.router) || !route ||
+        !same(route.tokenIn, NATIVE) || !same(route.tokenOut, cfg.react) ||
+        integer(route.amountIn) !== funding.swap) {
+      throw new Error("KyberSwap returned a different router, pair or input amount.");
+    }
+    const quoted = integer(route.amountOut);
+    const minimum = (quoted * (10000n - SLIPPAGE) + 9999n) / 10000n;
+    const minReact = minimum > cfg.minReact ? minimum : cfg.minReact;
+    if (!quoted || minReact > quoted) {
+      throw new Error("The quote is below the factory’s REACT minimum. Increase the swap amount and review again.");
+    }
+    const deadline = BigInt(Math.floor(Date.now() / 1000)) + 600n;
+    const built = await kyber("/route/build", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        routeSummary: route,
+        sender: FACTORY,
+        recipient: FACTORY,
+        slippageTolerance: Number(SLIPPAGE),
+        deadline: Number(deadline)
+      })
+    });
+    if (!same(built.routerAddress, cfg.router) || integer(built.amountIn) !== funding.swap ||
+        !/^0x(?:[0-9a-f]{2}){4,}$/i.test(built.data)) {
+      throw new Error("KyberSwap returned invalid calldata, router or input amount.");
+    }
+    const expected = integer(built.amountOut);
+    if (expected < minReact) throw new Error("The built quote is below the reviewed minimum. Request another quote.");
+    return { args: [funding.period, funding.check, funding.swap, built.data, minReact], expected, minReact, deadline };
+  }
+
+  async function openTerms(cfg) {
+    const pool = address(el("pool").value.trim());
+    const coins = COINS.map((coin) => ({
+      ...coin, amount: units(el(coin.input).value, coin.decimals, coin.symbol)
+    }));
+    const width = integer(el("width").value.trim(), 65535n);
+    const grace = integer(el("open-grace").value.trim(), 4294967295n);
+    const loss = integer(el("loss").value.trim(), 9999n);
+    const stake = el("open-stake").checked;
+    const exit = coins.find((coin) => coin.symbol === el("exit").value);
+    const [token0, token1, spacing] = await Promise.all([
+      read(pool, poolABI, "token0"), read(pool, poolABI, "token1"), read(pool, poolABI, "tickSpacing")
+    ]);
+    const registered = await read(cfg.poolFactory, poolABI, "getPool", [token0, token1, spacing]);
+    if (!same(registered, pool) || spacing <= 0n) throw new Error("This pool is outside the guard’s Slipstream factory.");
+    const inPool = (coin) => same(coin.address, token0) || same(coin.address, token1);
+    const spend = coins.filter((coin) => coin.amount > 0n);
+    if (!width || !spend.length) throw new Error("Enter a positive half width and at least one positive token amount.");
+    if (spend.some((coin) => !inPool(coin)) || (exit && !inPool(exit))) {
+      throw new Error("The selected pool must contain each funded token and your selected exit token.");
+    }
+    const amountFor = (token) => coins.find((coin) => same(coin.address, token))?.amount ?? 0n;
+    return {
+      args: [
+        pool, amountFor(token0), amountFor(token1), width, 0n, 0n,
+        stake, grace, loss, [], ZERO, false, exit?.address ?? ZERO
+      ],
+      spend,
+      summary: [
+        `Open in pool ${pool}`,
+        `Wallet funds: ${spend.map((coin) => `${format(coin.amount, coin.decimals)} ${coin.symbol}`).join(" + ")}`,
+        `Half width: ${width} tick spacings · ${stake ? "stake" : "hold unstaked"}`,
+        `Grace: ${grace} seconds · loss limit: ${loss} bps · exit: ${exit?.symbol ?? "both pool tokens"}`,
+        "Mint minimums are zero for both tokens. The guard applies its own rebalance and entry checks."
+      ]
+    };
+  }
+
+  async function depositTerms(cfg, owner) {
+    if (!el("nft").value) throw new Error("Select a Slipstream NFT.");
+    const id = integer(el("nft").value);
+    const stake = el("deposit-stake").checked;
+    const grace = integer(el("deposit-grace").value.trim(), 4294967295n);
+    if (!same(await read(cfg.npm, npmABI, "ownerOf", [id]), owner)) {
+      throw new Error(`Position #${id} is no longer in this wallet.`);
+    }
+    return {
+      args: [id, stake, grace], id,
+      summary: [`Deposit NFT #${id} · ${stake ? "stake" : "hold unstaked"} · grace: ${grace} seconds`]
+    };
+  }
+
+  function showPlan(next, text) {
+    plan = next;
+    el("summary").textContent = text.join("\n");
+    el("progress").textContent = "";
+    el("review").hidden = false;
+    el("review").scrollIntoView({ block: "nearest" });
+  }
+
+  async function prepareCreation(door) {
+    const owner = account;
+    const cfg = config;
+    await assertWallet(owner);
+    const funding = readFunding(cfg);
+    const terms = door === "open" ? await openTerms(cfg) : await depositTerms(cfg, owner);
+    const [addresses, route] = await Promise.all([factory("nextGuard", [owner]), quote(cfg, funding)]);
+    await assertWallet(owner);
+    const [guard, timer] = addresses;
+    const method = door === "open" ? "openFor" : "depositFor";
+    const args = door === "open" ? [terms.args, route.args] : [...terms.args, route.args];
+    const data = factoryABI.encodeFunctionData(method, args);
+    showPlan({ owner, cfg, guard, timer, method, data, terms, route, value: funding.total }, [
+      ...terms.summary,
+      `Approval spender and predicted guard: ${guard}`,
+      `Predicted Reactive timer: ${timer}`,
+      `Base reserve: ${format(funding.check)} ETH · swap: ${format(funding.swap)} ETH · bridge budget: ${format(funding.fee)} ETH`,
+      `Total ETH sent (msg.value): ${format(funding.total)} ETH (${funding.total} wei), plus wallet gas`,
+      `Expected: ${format(route.expected, cfg.reactDecimals)} REACT before bridge fees`,
+      `Minimum bought: ${format(route.minReact, cfg.reactDecimals)} REACT · KyberSwap slippage: 1%`,
+      "Each required approval is a separate zero-value transaction. Avoid creating another guard from this account until this transaction settles."
+    ]);
+  }
+
+  function prepareWithdrawal(owner, guard, timer, method, amount) {
+    if (!same(account, owner)) throw new Error("Refresh the guard list for the selected wallet.");
+    const what = method === "withdraw" ? `Withdraw NFT #${amount}` : `Withdraw ${format(amount)} ETH of reserve`;
+    const data = guardABI.encodeFunctionData(method, [amount]);
+    showPlan({ owner, guard, timer, method, data, value: 0n, what }, [
+      what, `Guard: ${guard}`, `Recipient: ${owner}`, "ETH sent (msg.value): 0 ETH, plus wallet gas"
+    ]);
+  }
+
+  async function assertPrediction(current) {
+    if (BigInt(Math.floor(Date.now() / 1000)) + 30n >= current.route.deadline) {
+      throw new Error("The KyberSwap quote is expiring. Review the door again for a fresh quote.");
+    }
+    const [guard, timer] = await factory("nextGuard", [current.owner]);
+    if (!same(guard, current.guard) || !same(timer, current.timer)) {
+      throw new Error("The predicted guard or timer changed. Review again before sending.");
+    }
+  }
+
+  async function simulate(tx, erc20Approval) {
+    try {
+      const estimate = BigInt(await rpc("eth_estimateGas", [tx]));
+      const gas = E.toQuantity((estimate * 130n + 99n) / 100n);
+      const result = await rpc("eth_call", [{ ...tx, gas }, "latest"]);
+      if (erc20Approval && !tokenABI.decodeFunctionResult("approve", result)[0]) {
+        throw new Error("The token returned false for the approval.");
+      }
+      return gas;
+    } catch (error) {
+      throw new Error(`Simulation failed. ${errorText(error)}`);
+    }
+  }
+
+  async function receiptFor(hash) {
+    for (let attempt = 0; attempt < 90; attempt++) {
+      const receipt = await rpc("eth_getTransactionReceipt", [hash]).catch(() => null);
+      if (receipt?.blockNumber) return receipt;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    throw new Error("Receipt pending. Use Refresh to check the submitted transaction before retrying.");
+  }
+
+  let pendingRecord = null;
+
+  async function settlePending() {
+    const record = pendingRecord;
+    if (!record) return;
+    const receipt = await receiptFor(record.hash);
+    pendingRecord = null;
+    pendingHash = null;
+    if (receipt.status !== "0x1") {
+      record.state.textContent = " · reverted";
+      throw new Error(`${record.label} reverted on Base. The wallet paid gas.`);
+    }
+    record.state.textContent = " · confirmed";
+    if (record.creation) {
+      let created;
+      for (const log of receipt.logs) {
+        if (!same(log.address, FACTORY)) continue;
+        try {
+          const decoded = factoryABI.parseLog(log);
+          if (decoded?.name === "GuardCreated" && same(decoded.args.owner, record.current.owner)) {
+            created = decoded.args;
+            break;
+          }
+        } catch { /* Other factory log. */ }
+      }
+      if (!created) {
+        throw new Error("Creation confirmed, but its GuardCreated event was unavailable. Refresh your guard list.");
+      }
+      addressLinks(record.entry, created.guard, created.timer);
+      if (!same(created.guard, record.current.guard) || !same(created.timer, record.current.timer)) {
+        throw new Error("The confirmed guard or timer differs from the preview. Check the receipt and your guard list.");
+      }
+    }
+  }
+
+  async function send(current, to, data, value, label, { creation = false, erc20 = false, beforeSend } = {}) {
+    if (pendingHash) throw new Error("Refresh to resolve the pending transaction first.");
+    const tx = { from: current.owner, to, data, value: E.toQuantity(value) };
+    el("progress").textContent = `Simulating ${label}.`;
+    const gas = await simulate(tx, erc20);
+    if (beforeSend) await beforeSend();
+    el("progress").textContent = `Confirm ${label} in your wallet. ETH sent: ${format(value)} ETH, plus wallet gas.`;
+    await assertWallet(current.owner);
+    const hash = await wallet.request({ method: "eth_sendTransaction", params: [{ ...tx, gas }] });
+    if (!/^0x[0-9a-f]{64}$/i.test(hash)) throw new Error("The wallet did not return a valid transaction hash.");
+    pendingHash = hash;
+    const entry = document.createElement("li");
+    const state = document.createTextNode(" · pending");
+    entry.append(link(label, `${SCAN}/tx/${hash}`), state);
+    if (!creation) addressLinks(entry, current.guard, current.timer);
+    el("activity").prepend(entry);
+    el("activity-card").hidden = false;
+    pendingRecord = { hash, entry, state, label, creation, current };
+    el("progress").textContent = `Waiting for ${label} to confirm on Base.`;
+    await settlePending();
+  }
+
+  async function submit() {
+    const current = plan;
+    if (!current) throw new Error("Review a transaction first.");
+    await assertWallet(current.owner);
+    if (!current.route) {
+      const owner = await factory("ownerOf", [current.guard]);
+      if (!same(owner, current.owner)) throw new Error("This wallet does not own the guard.");
+      await send(current, current.guard, current.data, current.value, current.what);
+    } else {
+      const predict = () => assertPrediction(current);
+      await predict();
+      if (current.method === "openFor") {
+        for (const coin of current.terms.spend) {
+          const balance = await read(coin.address, tokenABI, "balanceOf", [current.owner]);
+          if (balance < coin.amount) throw new Error(`Insufficient ${coin.symbol} balance.`);
+          const allowance = await read(coin.address, tokenABI, "allowance", [current.owner, current.guard]);
+          if (allowance === coin.amount) continue;
+          const data = tokenABI.encodeFunctionData("approve", [current.guard, coin.amount]);
+          const label = `Approve ${format(coin.amount, coin.decimals)} ${coin.symbol}`;
+          await send(current, coin.address, data, 0n, label, { erc20: true, beforeSend: predict });
+          const approved = await read(coin.address, tokenABI, "allowance", [current.owner, current.guard]);
+          if (approved !== coin.amount) throw new Error(`${coin.symbol} allowance differs from the reviewed amount.`);
+        }
+      } else {
+        const { id } = current.terms;
+        const npm = current.cfg.npm;
+        const owner = await read(npm, npmABI, "ownerOf", [id]);
+        if (!same(owner, current.owner)) throw new Error(`Position #${id} is no longer in this wallet.`);
+        const approved = await read(npm, npmABI, "getApproved", [id]);
+        if (!same(approved, current.guard)) {
+          const data = npmABI.encodeFunctionData("approve", [current.guard, id]);
+          await send(current, npm, data, 0n, `Approve NFT #${id}`, { beforeSend: predict });
+          if (!same(await read(npm, npmABI, "getApproved", [id]), current.guard)) {
+            throw new Error("The NFT approval differs from the reviewed guard.");
+          }
+        }
+      }
+      const label = current.method === "openFor" ? "Open protected position" : "Protect existing position";
+      await send(current, FACTORY, current.data, current.value, label, { creation: true, beforeSend: predict });
+    }
+    clearPlan();
+    status("Transaction confirmed on Base.");
+    await refresh();
+  }
+
+  function clearPlan() {
+    plan = null;
+    el("review").hidden = true;
+  }
+
+  function updateButtons() {
+    el("connect").disabled = busy;
+    el("refresh").disabled = busy || (!account && !pendingHash);
+    for (const id of ["open", "deposit", "submit", "cancel"]) {
+      el(id).disabled = busy || (id !== "cancel" && Boolean(pendingHash));
+    }
+  }
+
+  async function run(action, keepReview = false) {
+    if (busy) return;
+    busy = true;
+    if (!keepReview) clearPlan();
+    updateButtons();
+    status("");
+    try {
+      await action();
+    } catch (error) {
+      const message = errorText(error);
+      if (plan) el("progress").textContent = "";
+      status(message, true);
+      if (!el("review").hidden) el("progress").textContent = message;
+    } finally {
+      busy = false;
+      updateButtons();
+    }
+  }
+
+  function resetWallet() {
+    account = null;
+    config = null;
+    clearPlan();
+    el("wallet").textContent = "";
+    el("doors").hidden = true;
+    el("guards").textContent = "Connect a wallet to see your guards.";
+    el("nft").replaceChildren(new Option("Connect to load NFTs", ""));
+    el("connect").textContent = "Connect wallet";
+    updateButtons();
+  }
+
+  el("pool").value = DEFAULT_POOL;
+  el("connect").addEventListener("click", () => run(connect));
+  el("refresh").addEventListener("click", () => run(async () => {
+    if (pendingHash) {
+      await settlePending();
+      status("Transaction confirmed on Base.");
+    }
+    await refresh();
+  }));
+  el("open").addEventListener("click", () => run(() => prepareCreation("open")));
+  el("deposit").addEventListener("click", () => run(() => prepareCreation("deposit")));
+  el("submit").addEventListener("click", () => run(submit, true));
+  el("cancel").addEventListener("click", clearPlan);
+  el("doors").addEventListener("input", () => {
+    if (!busy) clearPlan();
+  });
+  wallet?.on?.("accountsChanged", (accounts) => {
+    if (account && !same(accounts[0], account)) {
+      resetWallet();
+      status("Wallet account changed. Connect again to continue.");
+    }
+  });
+  wallet?.on?.("chainChanged", (chain) => {
+    if (chain !== BASE && account) {
+      resetWallet();
+      status("Wallet network changed. Connect on Base to continue.");
+    }
+  });
+});
+</script>
+</body>
+</html>
