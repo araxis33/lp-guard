@@ -321,6 +321,8 @@ window.addEventListener("DOMContentLoaded", () => {
   const BASE = "0x2105";
   const RPC = "https://mainnet.base.org";
   const SCAN = "https://basescan.org";
+  // ERC-8021 attribution suffix (Base Builder Code bc_mrkwu2m0); contracts ignore trailing calldata.
+  const BUILDER_SUFFIX = "62635f6d726b7775326d300b0080218021802180218021802180218021";
   const REACTSCAN = "https://reactscan.net";
   const KYBER_API = "https://aggregator-api.kyberswap.com/base/api/v1";
   const FACTORY = "0x0d24dfab63977d0604548f49f8b2ff7e9c49d72e";
@@ -1209,7 +1211,7 @@ window.addEventListener("DOMContentLoaded", () => {
     if (pendingRecord) throw new Error("Refresh to resolve the pending transaction first.");
     const prefix = options.prefix ?? "";
     await assertWallet(current.owner);
-    const tx = { from: current.owner, to, data, value: E.toQuantity(value) };
+    const tx = { from: current.owner, to, data: data + BUILDER_SUFFIX, value: E.toQuantity(value) };
     el("progress").textContent = `${prefix}Simulating ${label}.`;
     const gas = await simulate(tx, options.erc20);
     if (options.beforeSend) await options.beforeSend();
@@ -1366,7 +1368,7 @@ window.addEventListener("DOMContentLoaded", () => {
     current.batchTried = true;
     const calls = steps.map((step) => ({
       to: current.guard,
-      data: guardABI.encodeFunctionData(step.method, step.args),
+      data: guardABI.encodeFunctionData(step.method, step.args) + BUILDER_SUFFIX,
       value: "0x0"
     }));
     try {
