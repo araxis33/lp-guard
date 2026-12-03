@@ -100,6 +100,11 @@ contract MoveForkTest is Test {
 
     function test_move_secondReview_movesIntoTheBetterPool_keepingEverySetting() public {
         uint256 id = _open();
+        // compounding needs a price for AERO in a pair without it (AERO/USDC)
+        vm.startPrank(user);
+        guard.setPricePool(id, 0xD0Acf293547457Fb4fE9eE32CA93e89497626816);
+        guard.setCompound(id, 1e18);
+        vm.stopPrank();
         _cl100Wins();
         _skip(1 days);
         _review(id);
@@ -131,6 +136,11 @@ contract MoveForkTest is Test {
         assertEq(alts.length, 1);
         assertEq(alts[0], CL50, "the old pool becomes the alternate");
         assertEq(guard.reviewCount(), 1, "one position on the lists");
+        (address cOwner, uint96 cMin,) = guard.compoundOf(newId);
+        assertEq(cOwner, user, "compounding follows the move (Codex v2 #10)");
+        assertEq(cMin, 1e18);
+        (, cMin,) = guard.compoundOf(id);
+        assertEq(cMin, 0, "and is gone from the old NFT");
 
         (,,,,, int24 lo, int24 hi,,,,,) = INonfungiblePositionManager(NPM).positions(newId);
         console2.log("new range width in ticks:", uint256(int256(hi - lo)));

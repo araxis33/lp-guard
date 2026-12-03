@@ -300,6 +300,8 @@ contract ParkForkTest is Test {
 
     function test_reenter_twoReadingsTwentyHoursApart_thenBackIntoThePoolThatPays() public {
         uint256 id = _openAs(user, _params(0.1e18, 300e6, 2, true));
+        vm.prank(user);
+        guard.setCompound(id, 1e18);
         _closedByItself(id);
         _cl100Pays();
         _skip(1 days);
@@ -328,6 +330,9 @@ contract ParkForkTest is Test {
         assertEq(pool, CL100, "in the pool that pays");
         assertEq(INonfungiblePositionManager(NPM).ownerOf(newId), gauge, "staked");
         assertTrue(guard.reenterOn(newId), "keeps parking");
+        (address cOwner, uint96 cMin,) = guard.compoundOf(newId);
+        assertEq(cOwner, user, "compounding follows it back in (Codex v2 #10)");
+        assertEq(cMin, 1e18);
         (uint32 grace,) = guard.rangeWatch(newId);
         assertEq(grace, 3 hours, "keeps its grace");
         address[] memory alts = guard.alternatesOf(newId);
@@ -353,6 +358,33 @@ contract ParkForkTest is Test {
         (address owner,,,,,,,,) = guard.parked(id);
         assertEq(owner, user, "stays parked while no pool pays");
         assertEq(guard.moveVote(id), address(0));
+    }
+
+    /// Codex v2 #7: an owner's price exit is for good, so parked coins never go back in while the price is past
+    /// its limits. (v1 guards cannot set one; the setting is written straight into storage slot 19, `_px`.)
+    function test_reenter_neverWhileThePriceIsPastTheOwnersPriceExit() public {
+        uint256 id = _openAs(user, _params(0.1e18, 300e6, 2, true));
+        _closedByItself(id);
+        _cl100Pays();
+        _skip(1 days);
+        _reviewRun();
+        _skip(21 hours);
+        // below = above = MAX_TICK, on: every price is at or below `below`
+        uint256 maxTick = 887272;
+        vm.store(address(guard), bytes32(uint256(19)), bytes32(maxTick | (maxTick << 24) | (uint256(1) << 48)));
+        vm.expectEmit(true, false, false, false, address(guard));
+        emit GuardCore.ReenterFailed(id);
+        _reviewRun();
+        (address owner,,,,,,,,) = guard.parked(id);
+        assertEq(owner, user, "still parked");
+        // the owner turns the price exit off: the next pair of readings takes it back in
+        vm.store(address(guard), bytes32(uint256(19)), bytes32(0));
+        _skip(21 hours);
+        _reviewRun();
+        _skip(21 hours);
+        _reviewRun();
+        (owner,,,,,,,,) = guard.parked(id);
+        assertEq(owner, address(0), "back in once the limit no longer stands");
     }
 
     function test_reenter_poolBeingPushed_failsWhole_staysParked_waitsAgain() public {

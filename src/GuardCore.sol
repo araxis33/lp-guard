@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
-import {INonfungiblePositionManager, ICLFactory, ICLPool, ICLGauge, IERC20, ISugarHelper} from "./interfaces/IAero.sol";
+import {INonfungiblePositionManager, ICLFactory, ICLPool, ICLGauge, IERC20, ISugarHelper, IVoter} from "./interfaces/IAero.sol";
 import {MulDiv} from "./lib/MulDiv.sol";
 import {PoolMath} from "./lib/PoolMath.sol";
 import {GuardMeter} from "./GuardMeter.sol";
@@ -238,6 +238,78 @@ abstract contract GuardCore is AbstractCallback {
     /// @dev The pool the guard is swapping in right now; only it may ask to be paid.
     address internal swapPool;
 
+    // ---- v2: one guard (an EIP-1167 clone) per position, set up by GuardFactory ----
+
+    /// @notice v2: the only owner this guard serves (zero on v1, where anyone may hand in positions).
+    address public user;
+    /// @notice v2: the factory that made this guard; it may open or hand in a position for `user` only.
+    address public factory;
+    /// @notice v2: this guard's own clock on Reactive Network, the only sender its callbacks are taken from.
+    address public timer;
+    /// @notice v2: the position left the guard for good; the clock stops and nothing can come in again.
+    bool public retired;
+    /// @notice v2 (from Revert): close when the 30-minute average price is at or below `below` or at or above
+    ///         `above` (ticks of the pair, token1 per token0) at two checks in a row. One setting per guard: it
+    ///         stays with the position through a move or a re-entry, since every pool of a pair shares its ticks.
+    struct PriceExit {
+        int24 below;
+        int24 above;
+        bool on;
+        uint64 seenAt; // first check that found the price past a limit; 0 = not past
+        bool seenAbove; // which limit that first sighting was past (a second one must be past the same)
+    }
+
+    PriceExit internal _px;
+    /// @dev v2: counts this guard's REACT bridge messages, so no two of them share an id (Codex v2 r2).
+    uint256 internal _bridgeNonce;
+
+    /// @notice v2: the position left this guard for good; its clock on Reactive stops on this event.
+    event Retired(address indexed owner);
+    event PriceExitSet(int24 below, int24 above, bool on);
+    event PriceExitDue(uint256 indexed tokenId, int24 averageTick);
+    /// @notice v2: what a close with an exit token actually paid the owner (both non-zero: the swap into the
+    ///         exit token failed or was partial, and the owner got both tokens).
+    event PaidOut(uint256 indexed tokenId, address indexed owner, uint256 amount0, uint256 amount1);
+
+    /// @notice v2: a position may hold at most 1/MAX_POOL_SHARE of the liquidity in range in its pool, so moving
+    ///         that pool's price past a limit for the 30-minute average costs far more than a close can pay.
+    uint256 public constant MAX_POOL_SHARE = 10;
+    /// @notice v2: a first sighting past a price limit older than this no longer counts (checks are at most
+    ///         4 hours apart, so two checks in a row always fit).
+    uint64 public constant PRICE_STALE = 6 hours;
+
+    error Retired_();
+    error ThinPool();
+    error DeadGauge();
+
+    /// @dev v2: the guard holds one position or parked plan; refused before anything is moved (Codex v2 r2).
+    function _slotFree() internal view {
+        if (user != address(0) && _reviewList.length != 0) revert Full();
+    }
+
+    /// @dev v1: the caller. v2: `user`, when the call comes from `user` or from the factory acting for `user`.
+    function _caller() internal view returns (address) {
+        address u = user;
+        if (u == address(0)) return msg.sender;
+        if (retired) revert Retired_();
+        if (msg.sender != u && msg.sender != factory) revert NotOwner();
+        return u;
+    }
+
+    /// @dev v2: once nothing is guarded or parked here any more, tell the clock to stop (once).
+    function _maybeRetire() internal {
+        if (user != address(0) && !retired && _reviewList.length == 0) {
+            retired = true;
+            emit Retired(user);
+        }
+    }
+
+    /// @dev Callbacks: v1 from the immutable sender, v2 only from this guard's own timer.
+    function _onlyClock(address sender_) internal view {
+        if (user == address(0)) _onlyCallbackSender(sender_);
+        else if (sender_ != timer || sender_ == address(0)) revert NotOwner();
+    }
+
     /// @dev Per position (v1.3): put its AERO back into the same position instead of paying it out.
     ///      `owner` is who turned it on: a setting left behind on an NFT id that later comes back under
     ///      another owner does nothing. `min` = least AERO worth one compound; 0 = off.
@@ -313,6 +385,7 @@ abstract contract GuardCore is AbstractCallback {
         delete _moveVote[tokenId];
         delete moveVoteAt[tokenId];
         _rangeWatch[tokenId].outSince = 0;
+        if (_px.seenAt != 0) _px.seenAt = 0; // a sighting belongs to the position that is gone now
         (,, address t0, address t1,, int24 lower, int24 upper,,,,,) = npm.positions(tokenId);
         (uint256 a0, uint256 a1) = _cashOut(tokenId, g, t0, t1, safe);
         alternates[tokenId].push(g.pool);
@@ -343,6 +416,13 @@ abstract contract GuardCore is AbstractCallback {
         (uint256 a0, uint256 a1) = _cashOut(tokenId, g, t0, t1, safe);
         if (a0 > 0 && !IERC20(t0).transfer(g.owner, a0)) revert TransferFailed();
         if (a1 > 0 && !IERC20(t1).transfer(g.owner, a1)) revert TransferFailed();
+        emit PaidOut(tokenId, g.owner, a0, a1);
+    }
+
+    /// @dev A wallet estimates the least gas a call succeeds with, and a close succeeds without its exit
+    ///      swap too: so an owner's call that may close asks for room for the swap up front.
+    function _swapRoom(uint256 tokenId) internal view {
+        if (_exitToken[tokenId] != address(0) && gasleft() < 2_500_000) revert BadLimit();
     }
 
     /// @dev Empties the position into the guard (AERO to the owner) and, when `safe` is one of its tokens,
@@ -608,9 +688,10 @@ abstract contract GuardCore is AbstractCallback {
     ///      review, and tells the Reactive contract what to watch.
     function _guard(uint256 tokenId, address owner, bool stake, uint32 graceSeconds) internal {
         address pool = _poolOf(tokenId);
-        address gauge;
+        address gauge = stake ? ICLPool(pool).gauge() : address(0);
+        // checked before staking, so a dead or missing gauge says so (Codex v2 r2)
+        if (user != address(0)) _eligible(tokenId, pool, gauge, stake);
         if (stake) {
-            gauge = ICLPool(pool).gauge();
             npm.approve(gauge, tokenId);
             ICLGauge(gauge).deposit(tokenId);
         }
@@ -626,6 +707,18 @@ abstract contract GuardCore is AbstractCallback {
         emit Deposited(tokenId, owner, gauge);
     }
 
+    /// @dev v2: every position this guard takes in (open, hand-in, move, going back in) must sit in a pool the
+    ///      checks can rely on: 30 minutes of price history (the average every decision uses), an activated gauge when
+    ///      it is staked, and at most 1/MAX_POOL_SHARE of the pool's liquidity in range. A price sighting of
+    ///      the position before never carries over to this one.
+    function _eligible(uint256 tokenId, address pool, address gauge, bool stake) internal {
+        _twapTick(pool); // reverts NoPriceHistory
+        if (stake && (gauge == address(0) || !IVoter(ICLGauge(gauge).voter()).isActivated(gauge))) revert DeadGauge();
+        (,,,,,,, uint128 liq,,,,) = npm.positions(tokenId);
+        if (uint256(liq) * MAX_POOL_SHARE > ICLPool(pool).liquidity()) revert ThinPool();
+        if (_px.seenAt != 0) _px.seenAt = 0;
+    }
+
     /// @dev The pool a position sits in.
     function _poolOf(uint256 tokenId) internal view returns (address) {
         (,, address token0, address token1, int24 tickSpacing,,,,,,,) = npm.positions(tokenId);
@@ -633,7 +726,8 @@ abstract contract GuardCore is AbstractCallback {
     }
 
     function _list(uint256 tokenId) internal {
-        if (_reviewList.length >= MAX_LISTED) revert Full();
+        // v2: one position or parked plan per guard, its budget and price limits are that position's only
+        if (_reviewList.length >= (user == address(0) ? MAX_LISTED : 1)) revert Full();
         _reviewList.push(tokenId);
         reviewSlot[tokenId] = _reviewList.length;
     }
@@ -650,7 +744,7 @@ abstract contract GuardCore is AbstractCallback {
 
     /// @dev Takes `amount` of `token` from the caller.
     function _pull(address token, uint256 amount) internal {
-        if (amount > 0 && !IERC20(token).transferFrom(msg.sender, address(this), amount)) revert TransferFailed();
+        if (amount > 0 && !IERC20(token).transferFrom(_caller(), address(this), amount)) revert TransferFailed();
     }
 
     /// @dev Claims the position's AERO to `to` and takes the NFT out of the gauge.
