@@ -192,9 +192,11 @@ window.addEventListener("DOMContentLoaded", () => {
     "function guardAddress(address,uint256) view returns (address)",
     "function timerAddress(address) view returns (address)",
     "function ownerOf(address) view returns (address)",
+    "function everyOf(address) view returns (uint32)",
     "function nextGuard(address) view returns (address guard,address timer)",
     `function openFor(${openType} p,${fundingType} f) payable returns (address guard,uint256 tokenId)`,
     `function depositFor(uint256 tokenId,bool stake,uint32 graceSeconds,${fundingType} f) payable returns (address guard)`,
+    `function fundChecks(address guard,${fundingType} f) payable`,
     "event GuardCreated(address indexed owner,address indexed guard,address indexed timer,uint32 checkEvery,bool retired)",
     ...[
       "Reentrancy()", "TooLittleEth()", "SwapFailed()", "TooLittleReact(uint256 got)",
@@ -418,6 +420,7 @@ window.addEventListener("DOMContentLoaded", () => {
       el("guards").textContent = `Guard list unavailable. ${errorText(results[0].reason)}`;
     } else {
       el("guards").replaceChildren(results[0].value);
+      updateButtons();
     }
     if (results[1].status === "rejected") {
       el("nft").replaceChildren(new Option("NFT list unavailable. Refresh to retry.", ""));
@@ -503,6 +506,22 @@ window.addEventListener("DOMContentLoaded", () => {
           row.append(label, button);
           card.append(row);
         }
+        if (!retired) {
+          const row = document.createElement("div");
+          row.className = "row";
+          const label = document.createElement("label");
+          label.textContent = "Top-up amount (ETH)";
+          const input = document.createElement("input");
+          input.inputMode = "decimal";
+          input.value = "0.0002";
+          label.append(input);
+          const button = document.createElement("button");
+          button.className = "ghost";
+          button.textContent = "Top up checks";
+          button.addEventListener("click", () => run(() => prepareTopUp(owner, guard, timer, input.value)));
+          row.append(label, button);
+          card.append(row);
+        }
       } catch (error) {
         if (isBlockNotFound(error)) throw error;
         card.append(`Guard ${index + 1n} could not be fully read. ${errorText(error)}`);
@@ -570,7 +589,7 @@ window.addEventListener("DOMContentLoaded", () => {
       throw new Error("KyberSwap returned invalid calldata, router or input amount.");
     }
     const expected = integer(built.amountOut);
-    if (expected < minReact) throw new Error("The built quote is below the reviewed minimum. Request another quote.");
+    if (expected < minReact) throw new Error("The built quote is below the quoted minimum. Request another quote.");
     return { args: [funding.period, funding.check, funding.swap, built.data, minReact], expected, minReact, deadline };
   }
 
@@ -640,20 +659,16 @@ window.addEventListener("DOMContentLoaded", () => {
     await assertWallet(owner);
     const funding = readFunding(cfg);
     const terms = door === "open" ? await openTerms(cfg) : await depositTerms(cfg, owner);
-    const [addresses, route] = await Promise.all([factory("nextGuard", [owner]), quote(cfg, funding)]);
+    const [guard, timer] = await factory("nextGuard", [owner]);
     await assertWallet(owner);
-    const [guard, timer] = addresses;
     const method = door === "open" ? "openFor" : "depositFor";
-    const args = door === "open" ? [terms.args, route.args] : [...terms.args, route.args];
-    const data = factoryABI.encodeFunctionData(method, args);
-    showPlan({ owner, cfg, guard, timer, method, data, terms, route, value: funding.total }, [
+    showPlan({ kind: "creation", owner, cfg, guard, timer, method, terms, funding }, [
       ...terms.summary,
       `Approval spender and predicted guard: ${guard}`,
       `Predicted Reactive timer: ${timer}`,
       `Base reserve: ${format(funding.check)} ETH · swap: ${format(funding.swap)} ETH · bridge budget: ${format(funding.fee)} ETH`,
       `Total ETH sent (msg.value): ${format(funding.total)} ETH (${funding.total} wei), plus wallet gas`,
-      `Expected: ${format(route.expected, cfg.reactDecimals)} REACT before bridge fees`,
-      `Minimum bought: ${format(route.minReact, cfg.reactDecimals)} REACT · KyberSwap slippage: 1%`,
+      "The KyberSwap quote (expected and minimum REACT, 1% slippage) is fetched right before the final transaction, after approvals are confirmed.",
       "Each required approval is a separate zero-value transaction. Avoid creating another guard from this account until this transaction settles."
     ]);
   }
@@ -662,15 +677,38 @@ window.addEventListener("DOMContentLoaded", () => {
     if (!same(account, owner)) throw new Error("Refresh the guard list for the selected wallet.");
     const what = method === "withdraw" ? `Withdraw NFT #${amount}` : `Withdraw ${format(amount)} ETH of reserve`;
     const data = guardABI.encodeFunctionData(method, [amount]);
-    showPlan({ owner, guard, timer, method, data, value: 0n, what }, [
+    showPlan({ kind: "withdrawal", owner, guard, timer, method, data, value: 0n, what }, [
       what, `Guard: ${guard}`, `Recipient: ${owner}`, "ETH sent (msg.value): 0 ETH, plus wallet gas"
     ]);
   }
 
+  async function assertTopUp(owner, guard, amount) {
+    const [retired, balance] = await Promise.all([
+      read(guard, guardABI, "retired"),
+      rpc("eth_getBalance", [owner, "latest"]).then(BigInt)
+    ]);
+    if (retired) throw new Error("This guard is retired.");
+    if (balance < amount) throw new Error("Insufficient ETH balance for this top-up.");
+  }
+
+  async function prepareTopUp(owner, guard, timer, input) {
+    const amount = units(input, 18, "top-up amount");
+    if (!amount) throw new Error("Enter a positive top-up amount.");
+    await assertWallet(owner);
+    const [checkEvery] = await Promise.all([
+      factory("everyOf", [guard]),
+      assertTopUp(owner, guard, amount)
+    ]);
+    await assertWallet(owner);
+    const data = factoryABI.encodeFunctionData("fundChecks", [guard, [checkEvery, amount, 0n, "0x", 0n]]);
+    showPlan({ kind: "topUp", owner, guard, timer, data, value: amount, what: "Top up checks" }, [
+      `Top up check reserve of guard ${guard}`,
+      `ETH sent (msg.value): ${format(amount)} ETH, plus wallet gas`,
+      "ETH first pays any callback debt of the guard, the rest stays as its check reserve. No REACT is bought."
+    ]);
+  }
+
   async function assertPrediction(current) {
-    if (BigInt(Math.floor(Date.now() / 1000)) + 30n >= current.route.deadline) {
-      throw new Error("The KyberSwap quote is expiring. Review the door again for a fresh quote.");
-    }
     const [guard, timer] = await factory("nextGuard", [current.owner]);
     if (!same(guard, current.guard) || !same(timer, current.timer)) {
       throw new Error("The predicted guard or timer changed. Review again before sending.");
@@ -713,6 +751,9 @@ window.addEventListener("DOMContentLoaded", () => {
       throw new Error(`${record.label} reverted on Base. The wallet paid gas.`);
     }
     record.state.textContent = " · confirmed";
+    if (plan === record.current && (record.creation || record.current.kind !== "creation")) {
+      clearPlan();
+    }
     if (record.creation) {
       let created;
       for (const log of receipt.logs) {
@@ -735,13 +776,15 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function send(current, to, data, value, label, { creation = false, erc20 = false, beforeSend } = {}) {
+  async function send(current, to, data, value, label, {
+    creation = false, erc20 = false, beforeSend, quoteText = ""
+  } = {}) {
     if (pendingHash) throw new Error("Refresh to resolve the pending transaction first.");
     const tx = { from: current.owner, to, data, value: E.toQuantity(value) };
-    el("progress").textContent = `Simulating ${label}.`;
+    el("progress").textContent = `${quoteText}Simulating ${label}.`;
     const gas = await simulate(tx, erc20);
     if (beforeSend) await beforeSend();
-    el("progress").textContent = `Confirm ${label} in your wallet. ETH sent: ${format(value)} ETH, plus wallet gas.`;
+    el("progress").textContent = `${quoteText}Confirm ${label} in your wallet. ETH sent: ${format(value)} ETH, plus wallet gas.`;
     await assertWallet(current.owner);
     const hash = await wallet.request({ method: "eth_sendTransaction", params: [{ ...tx, gas }] });
     if (!/^0x[0-9a-f]{64}$/i.test(hash)) throw new Error("The wallet did not return a valid transaction hash.");
@@ -753,7 +796,7 @@ window.addEventListener("DOMContentLoaded", () => {
     el("activity").prepend(entry);
     el("activity-card").hidden = false;
     pendingRecord = { hash, entry, state, label, creation, current };
-    el("progress").textContent = `Waiting for ${label} to confirm on Base.`;
+    el("progress").textContent = `${quoteText}Waiting for ${label} to confirm on Base.`;
     await settlePending();
   }
 
@@ -761,11 +804,14 @@ window.addEventListener("DOMContentLoaded", () => {
     const current = plan;
     if (!current) throw new Error("Review a transaction first.");
     await assertWallet(current.owner);
-    if (!current.route) {
+    if (current.kind === "withdrawal") {
       const owner = await factory("ownerOf", [current.guard]);
       if (!same(owner, current.owner)) throw new Error("This wallet does not own the guard.");
       await send(current, current.guard, current.data, current.value, current.what);
-    } else {
+    } else if (current.kind === "topUp") {
+      await assertTopUp(current.owner, current.guard, current.value);
+      await send(current, FACTORY, current.data, current.value, current.what);
+    } else if (current.kind === "creation") {
       const predict = () => assertPrediction(current);
       await predict();
       if (current.method === "openFor") {
@@ -794,8 +840,32 @@ window.addEventListener("DOMContentLoaded", () => {
           }
         }
       }
-      const label = current.method === "openFor" ? "Open protected position" : "Protect existing position";
-      await send(current, FACTORY, current.data, current.value, label, { creation: true, beforeSend: predict });
+
+      await assertWallet(current.owner);
+      el("progress").textContent = "Fetching a fresh KyberSwap quote.";
+      let route;
+      try {
+        route = await quote(current.cfg, current.funding);
+      } catch (error) {
+        throw new Error(`Could not get a fresh KyberSwap quote. ${errorText(error)} Use Continue in wallet to retry.`);
+      }
+      const beforeSend = async () => {
+        await predict();
+        if (BigInt(Math.floor(Date.now() / 1000)) + 30n >= route.deadline) {
+          throw new Error("The KyberSwap quote is expiring. Use Continue in wallet for a fresh quote.");
+        }
+      };
+      await beforeSend();
+      const open = current.method === "openFor";
+      const args = open ? [current.terms.args, route.args] : [...current.terms.args, route.args];
+      const data = factoryABI.encodeFunctionData(current.method, args);
+      const label = open ? "Open protected position" : "Protect existing position";
+      const decimals = current.cfg.reactDecimals;
+      const quoteText = `Expected: ${format(route.expected, decimals)} REACT before bridge fees\n` +
+        `Minimum bought: ${format(route.minReact, decimals)} REACT · KyberSwap slippage: 1%\n`;
+      await send(current, FACTORY, data, current.funding.total, label, { creation: true, beforeSend, quoteText });
+    } else {
+      throw new Error("Review a transaction first.");
     }
     clearPlan();
     status("Transaction confirmed on Base.");
@@ -812,6 +882,9 @@ window.addEventListener("DOMContentLoaded", () => {
     el("refresh").disabled = busy || (!account && !pendingHash);
     for (const id of ["open", "deposit", "submit", "cancel"]) {
       el(id).disabled = busy || (id !== "cancel" && Boolean(pendingHash));
+    }
+    for (const button of el("guards").querySelectorAll("button")) {
+      button.disabled = busy || Boolean(pendingHash);
     }
   }
 
@@ -850,11 +923,15 @@ window.addEventListener("DOMContentLoaded", () => {
   el("connect").addEventListener("click", () => run(connect));
   el("refresh").addEventListener("click", () => run(async () => {
     if (pendingHash) {
+      const { current, label } = pendingRecord;
       await settlePending();
-      status("Transaction confirmed on Base.");
+      status(`${label} confirmed on Base.`);
+      if (plan && plan === current) {
+        el("progress").textContent = `${label} confirmed. Use Continue in wallet to resume.`;
+      }
     }
     await refresh();
-  }));
+  }, Boolean(pendingHash)));
   el("open").addEventListener("click", () => run(() => prepareCreation("open")));
   el("deposit").addEventListener("click", () => run(() => prepareCreation("deposit")));
   el("submit").addEventListener("click", () => run(submit, true));
