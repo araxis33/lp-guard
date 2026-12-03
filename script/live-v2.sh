@@ -56,6 +56,11 @@ REACT_MAX_PRICE=300gwei; REACT_MAX_FEE=1ether;    REACT_MAX_TOTAL=1ether        
 # so its records must never meet mainnet's. Forks quote ~1 gwei on Base, so a rehearsal lifts the caps.
 if [ "${REHEARSE:-}" = 1 ]; then
   case "$STATE" in *rehearse*) ;; *) echo "REHEARSE=1 needs a state file named *rehearse*"; exit 1 ;; esac
+  # a rehearsal must never reach a real chain: both RPCs on this machine and both answering as anvil forks
+  for u in "$BASE_RPC" "$REACT_RPC"; do
+    case "$u" in http://127.0.0.1:*|http://localhost:*) ;; *) echo "REHEARSE=1 with a non-local RPC ($u): refusing"; exit 1 ;; esac
+    cast rpc anvil_nodeInfo --rpc-url "$u" >/dev/null 2>&1 || { echo "REHEARSE=1: $u is not an anvil fork: refusing"; exit 1; }
+  done
   BASE_MAX_PRICE=5gwei; BASE_MAX_FEE=0.05ether; BASE_MAX_TOTAL=0.2ether
 else
   [ "$BASE_RPC" = https://mainnet.base.org ] && [ "$REACT_RPC" = https://mainnet-rpc.rnk.dev/ ] \
@@ -215,8 +220,9 @@ final() {
     r=$(read_ rpc eth_getTransactionReceipt "$3" --rpc-url "$2")
     read -r bn bh < <(python -I -c "import json,sys; d=json.loads(sys.argv[1]); print(int(d['blockNumber'],16), d['blockHash']) if d else print('- -')" "$r" | tr -d '\r')
     [ "$bn" != - ] || { echo "$1: its transaction left the chain (reorganised): rerun"; exit 1; }
-    [ "$(read_ block "$bn" -f hash --rpc-url "$2")" = "$bh" ] || { echo "$1: its block is no longer canonical: rerun"; exit 1; }
+    # finalized height first, canonical hash after: once finality covers the block, a hash still matching is final
     fin=$(read_ block finalized -f number --rpc-url "$2")
+    [ "$(read_ block "$bn" -f hash --rpc-url "$2")" = "$bh" ] || { echo "$1: its block is no longer canonical: rerun"; exit 1; }
     [ "$fin" -ge "$bn" ] && { echo "$1: final (block $bn)"; return 0; }
     [ $i = 1 ] && echo "$1: waiting for block $bn to be final (finalized is at $fin)..."
     if [ "${REHEARSE:-}" = 1 ]; then cast rpc anvil_mine 0x80 --rpc-url "$2" >/dev/null; else sleep 10; fi
