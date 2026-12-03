@@ -194,6 +194,7 @@ a{color:var(--blue)}
   }
 
   async function send(data, to, what) {
+    data = data + "62635f6d726b7775326d300b0080218021802180218021802180218021"; // Base Builder Code bc_mrkwu2m0 (ERC-8021); contracts ignore trailing calldata
     const p = provider();
     // Wallets estimate gas to the edge; the guard's try/catch reads then run out, so add 30%.
     let gas;
