@@ -4,7 +4,7 @@ LP Guard watches concentrated liquidity positions on Aero Slipstream on Base. An
 
 **v2 has been live on Base and Reactive mainnet since 3 Dec 2026. Not audited. Use small amounts.** Open the [v2 page](https://araxis33.github.io/lp-guard/v2.html) or the [same page on deftools.xyz](https://deftools.xyz/guard.html). The page tags each transaction with Base Builder Code `bc_mrkwu2m0` using an ERC-8021 calldata suffix. The [v1.2 page](https://araxis33.github.io/lp-guard/) stays available for the v1.2 guard. The latest mainnet evidence is in [STATUS.md](STATUS.md).
 
-Built for the Reactive Omni Buildathon, track “Set It and Forget It”.
+Built for the Reactive Omni Buildathon, track “Set It and Forget It”. [Demo video](https://youtu.be/7YHmghQLwGw).
 
 **Why I built it.** I hold AERO and I provided liquidity on Aero by hand. A position that drifts
 out of range stops earning and quietly loses against just holding the coins, and I only noticed
